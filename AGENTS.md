@@ -34,3 +34,16 @@ Guidelines for AI coding agents working on `gravlift`.
 - **Standalone Script:** Keep all runtime logic inside `gravlift`. Do not introduce external runtime dependencies beyond standard system tools (`tar`, `find`, `cut`, `uniq`, `mktemp`, `ln`, `rm`, `cp`, `realpath`).
 - **Path Safety:** All destructive operations in `gravlift` must validate targets via `verify_safe_path()`. Never operate on `/`, `$HOME`, or unverified paths. User configuration (`~/.config/Antigravity`) must always be preserved during uninstallation.
 - **Hermetic Testing:** All tests in `tests/run_tests.sh` must execute strictly inside the temporary sandbox directory (`/tmp/tmp.XXXXXX`) with mocked `$HOME`, `$TMPDIR`, and `$PATH`. Always use `safe_rm_rf` in tests and ensure all tests pass (`make test` and `make check`) before proposing commits.
+
+## Commit Messages
+
+Follow the seven rules of a great Git commit message (<https://cbea.ms/git-commit/>):
+
+1. Separate subject from body with a blank line.
+2. Limit the subject line to 50 characters.
+3. Capitalize the subject line.
+4. Do not end the subject line with a period.
+5. Use the imperative mood in the subject line (completes *"If applied, this commit will `<subject>`"*).
+6. Wrap the body at 72 characters.
+7. Use the body to explain *what* and *why* rather than *how*.
+
