@@ -40,7 +40,7 @@ Guidelines for AI coding agents working on `gravlift`.
 Follow the seven rules of a great Git commit message (<https://cbea.ms/git-commit/>):
 
 1. Separate subject from body with a blank line.
-2. Limit the subject line to 50 characters.
+2. Limit the subject line to 50 characters (72 hard limit).
 3. Capitalize the subject line.
 4. Do not end the subject line with a period.
 5. Use the imperative mood in the subject line (completes *"If applied, this commit will `<subject>`"*).
