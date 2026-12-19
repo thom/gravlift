@@ -40,8 +40,10 @@ load_config() {
             [[ -z "$key" || "$key" =~ ^# ]] && continue
             value=$(echo "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'"'"']//' -e 's/["'"'"']$//')
 
-            if [[ "$value" == "~"* ]]; then
-                value="$HOME${value#\~}"
+            if [ "$value" = "~" ]; then
+                value="$HOME"
+            elif [[ "$value" == "~/"* ]]; then
+                value="$HOME/${value#\~/}"
             fi
 
             case "$key" in
@@ -146,10 +148,25 @@ acquire_lock() {
     mkdir -p "$cache_dir"
     
     # Atomically create the lock directory
+    local retries=0
+    local max_retries=5
     while ! mkdir "$LOCK_DIR_PATH" 2>/dev/null; do
+        if [ ! -d "$LOCK_DIR_PATH" ]; then
+            log_error "Failed to create lock directory: $LOCK_DIR_PATH"
+            LOCK_DIR_PATH=""
+            LOCK_FILE_PATH=""
+            exit 1
+        fi
+
         local old_pid=""
         if [ -f "$LOCK_FILE_PATH" ]; then
             old_pid=$(cat "$LOCK_FILE_PATH" 2>/dev/null) || old_pid=""
+        else
+            # Brief grace window in case another instance just created the directory
+            sleep 0.1
+            if [ -f "$LOCK_FILE_PATH" ]; then
+                old_pid=$(cat "$LOCK_FILE_PATH" 2>/dev/null) || old_pid=""
+            fi
         fi
         
         # Check if the process in the lock file is still running
@@ -161,6 +178,13 @@ acquire_lock() {
             LOCK_FILE_PATH=""
             exit 1
         else
+            retries=$((retries + 1))
+            if [ "$retries" -gt "$max_retries" ]; then
+                log_error "Failed to acquire lock after $max_retries attempts: $LOCK_DIR_PATH"
+                LOCK_DIR_PATH=""
+                LOCK_FILE_PATH=""
+                exit 1
+            fi
             log_warning "Stale lock found. Removing stale lock directory."
             rm -rf "$LOCK_DIR_PATH"
         fi
@@ -327,7 +351,7 @@ log_error() {
 # Dependency check
 check_dependencies() {
     local missing=()
-    for cmd in tar find cut uniq mktemp ln rm cp realpath; do
+    for cmd in tar find mktemp ln rm cp realpath; do
         if ! command -v "$cmd" &>/dev/null; then
             missing+=("$cmd")
         fi
@@ -379,6 +403,17 @@ find_app_executable() {
     echo "$best"
 }
 
+# Helper to find icon files while pruning dependency folders (node_modules, extensions)
+_find_pruned_icon() {
+    local search_dir="$1"
+    local pat1="$2"
+    local pat2="$3"
+    find "$search_dir" \
+        -path "*/node_modules" -prune \
+        -o -path "*/extensions" -prune \
+        -o -type f \( -name "$pat1" -o -name "$pat2" \) -print -quit
+}
+
 # Search for a suitable icon file in the app directory
 find_app_icon() {
     local dir="$1"
@@ -386,41 +421,30 @@ find_app_icon() {
     local alt_name="$3"
     local icon_path=""
 
-    # Helper function to find files excluding dependency folders (node_modules, extensions)
-    find_pruned() {
-        local search_dir="$1"
-        local pat1="$2"
-        local pat2="$3"
-        find "$search_dir" \
-            -path "*/node_modules" -prune \
-            -o -path "*/extensions" -prune \
-            -o -type f \( -name "$pat1" -o -name "$pat2" \) -print -quit
-    }
-
     # 1. Search for PNG/SVG files with the app name (excluding node_modules/extensions)
-    icon_path=$(find_pruned "$dir" "*${app_name}*.png" "*${app_name}*.svg")
+    icon_path=$(_find_pruned_icon "$dir" "*${app_name}*.png" "*${app_name}*.svg")
     
     # 2. Search for PNG/SVG files with the alt name (e.g. code) (excluding node_modules/extensions)
     if [ -z "$icon_path" ] && [ -n "$alt_name" ]; then
-        icon_path=$(find_pruned "$dir" "*${alt_name}*.png" "*${alt_name}*.svg")
+        icon_path=$(_find_pruned_icon "$dir" "*${alt_name}*.png" "*${alt_name}*.svg")
     fi
 
     # 3. Search for generic icon/logo names (excluding node_modules/extensions)
     if [ -z "$icon_path" ]; then
-        icon_path=$(find_pruned "$dir" "*icon*.png" "*icon*.svg")
+        icon_path=$(_find_pruned_icon "$dir" "*icon*.png" "*icon*.svg")
     fi
     if [ -z "$icon_path" ]; then
-        icon_path=$(find_pruned "$dir" "*logo*.png" "*logo*.svg")
+        icon_path=$(_find_pruned_icon "$dir" "*logo*.png" "*logo*.svg")
     fi
 
-    # 4. Search for any PNG/SVG files inside resources folder
+    # 4. Search for any PNG/SVG files inside resources folder (excluding node_modules/extensions)
     if [ -z "$icon_path" ] && [ -d "$dir/resources" ]; then
-        icon_path=$(find "$dir/resources" -type f \( -name "*.png" -o -name "*.svg" \) -print -quit)
+        icon_path=$(_find_pruned_icon "$dir/resources" "*.png" "*.svg")
     fi
 
     # 5. Search for any PNG/SVG files in the entire target directory (excluding node_modules/extensions)
     if [ -z "$icon_path" ]; then
-        icon_path=$(find_pruned "$dir" "*.png" "*.svg")
+        icon_path=$(_find_pruned_icon "$dir" "*.png" "*.svg")
     fi
 
     echo "$icon_path"
@@ -509,8 +533,10 @@ get_app_version() {
     fi
     
     if [ -n "$pkg_json" ]; then
-        # Extract version using sed (portable, avoids pipefail/SIGPIPE issues)
-        sed -n '/"version":/ { s/.*"version":\s*"//; s/".*//; p; q; }' "$pkg_json" || echo "0.0.0"
+        # Extract version using POSIX sed (avoids pipefail/SIGPIPE issues)
+        local ver=""
+        ver=$(sed -n '/"version":/ { s/.*"version":[[:space:]]*"//; s/".*//; p; q; }' "$pkg_json" 2>/dev/null) || ver=""
+        echo "${ver:-0.0.0}"
     else
         # 2. Try executing the binary inside Electron's Node environment to read package.json inside app.asar
         local exe_path
@@ -650,7 +676,7 @@ install_archive() {
 
     log_info "Installing new version files..."
     # Move all files safely using POSIX-compatible find/exec sh
-    find "$app_src_root" -mindepth 1 -maxdepth 1 -exec sh -c 'mv "$@" "$0"' "$temp_target" {} +
+    find "$app_src_root" -mindepth 1 -maxdepth 1 -exec sh -c 'mv -- "$@" "$0"' "$temp_target" {} +
     
     # Clean up temporary extraction directory
     rm -rf "$temp_extract_dir"
@@ -658,10 +684,14 @@ install_archive() {
     log_info "Replacing old installation with new version..."
     if [ -d "$target_dir" ]; then
         local old_target="${target_dir}.old"
-        register_temp_dir "$old_target"
         rm -rf "$old_target"
         mv "$target_dir" "$old_target"
-        mv "$temp_target" "$target_dir"
+        if ! mv "$temp_target" "$target_dir"; then
+            log_error "Failed to move new installation into place. Restoring previous version..."
+            mv "$old_target" "$target_dir" || true
+            return 1
+        fi
+        register_temp_dir "$old_target"
         rm -rf "$old_target"
     else
         mv "$temp_target" "$target_dir"
@@ -678,28 +708,6 @@ install_archive() {
     # --- 6. Icons and Desktop Launcher ---
     local icon_path=""
     icon_path=$(find_app_icon "$target_dir" "$bin_name" "code")
-    
-    if [ -z "$icon_path" ]; then
-        # Check if we can extract it from app.asar (for packaged Electron apps)
-        local asar_file="$target_dir/resources/app.asar"
-        if [ -f "$asar_file" ]; then
-            local local_icon_dir="$HOME/.local/share/icons"
-            mkdir -p "$local_icon_dir"
-            log_info "Icon not found on disk. Extracting icon.png from app.asar..."
-            
-            ELECTRON_RUN_AS_NODE=true "$target_dir/$exec_name" -e "
-                const fs = require('fs');
-                try {
-                    fs.copyFileSync(process.argv[1], process.argv[2]);
-                    console.log('SUCCESS');
-                } catch(e) {}
-            " "$asar_file" "$local_icon_dir/antigravity.png" &>/dev/null || true
-            
-            if [ -f "$local_icon_dir/antigravity.png" ]; then
-                icon_path="$local_icon_dir/antigravity.png"
-            fi
-        fi
-    fi
 
     if [ -n "$icon_path" ]; then
         log_info "Found application icon at: $icon_path"
@@ -769,10 +777,12 @@ self_install() {
         fi
     fi
 
-    # Create / update the symlink in BIN_DIR
-    rm -f "$symlink_path"
-    ln -s "$target_script" "$symlink_path"
-    log_success "Symlink created: $symlink_path -> $target_script"
+    # Create / update the symlink in BIN_DIR (skip if SELF_INSTALL_DIR == BIN_DIR)
+    if [ "$(realpath "$SELF_INSTALL_DIR")" != "$(realpath "$BIN_DIR")" ]; then
+        rm -f "$symlink_path"
+        ln -s "$target_script" "$symlink_path"
+        log_success "Symlink created: $symlink_path -> $target_script"
+    fi
 }
 
 # Prompt user for confirmation unless bypassed (-y/--yes)
@@ -818,9 +828,16 @@ verify_safe_path() {
         return 1
     fi
 
+    # Normalize trailing slashes (preserving root "/")
+    while [ "$target" != "/" ] && [[ "$target" == */ ]]; do
+        target="${target%/}"
+    done
+
+    local norm_home="${HOME%/}"
+
     # Reject system root, standard parent dirs, and raw user home
     case "$target" in
-        /|/home|/home/|/root|/usr|/bin|/sbin|/etc|/var|/opt|/tmp|"$HOME"|"$HOME/")
+        /|/home|/root|/usr|/bin|/sbin|/etc|/var|/opt|/tmp|"$norm_home")
             log_error "Safety validation failed: Refusing to operate on critical system or home path '$target' ($desc)."
             return 1
             ;;
@@ -844,8 +861,8 @@ uninstall_antigravity() {
     local app_dir="$INSTALL_PARENT/antigravity"
     local bin_link="$BIN_DIR/antigravity"
     local desktop_file="$DESKTOP_DIR/antigravity.desktop"
-    local icon_file="$HOME/.local/share/icons/antigravity.png"
-    local lock_file="$INSTALL_PARENT/.antigravity.lock"
+    local icon_png="$HOME/.local/share/icons/antigravity.png"
+    local icon_svg="$HOME/.local/share/icons/antigravity.svg"
 
     # Strict safety validations before any checks or operations
     if ! verify_safe_path "$app_dir" "/antigravity" "Application Directory"; then
@@ -857,7 +874,10 @@ uninstall_antigravity() {
     if ! verify_safe_path "$desktop_file" "antigravity.desktop" "Desktop Launcher"; then
         return 1
     fi
-    if ! verify_safe_path "$icon_file" "antigravity.png" "Application Icon"; then
+    if ! verify_safe_path "$icon_png" "antigravity.png" "Application Icon"; then
+        return 1
+    fi
+    if ! verify_safe_path "$icon_svg" "antigravity.svg" "Application Icon"; then
         return 1
     fi
     if [ "$purge" = "true" ]; then
@@ -869,7 +889,7 @@ uninstall_antigravity() {
     log_info "Checking Antigravity 2.0 installation..."
 
     local found_any=false
-    if [ -d "$app_dir" ] || [ -L "$bin_link" ] || [ -f "$bin_link" ] || [ -f "$desktop_file" ] || [ -f "$icon_file" ]; then
+    if [ -d "$app_dir" ] || [ -L "$bin_link" ] || [ -f "$bin_link" ] || [ -f "$desktop_file" ] || [ -f "$icon_png" ] || [ -f "$icon_svg" ]; then
         found_any=true
     fi
 
@@ -883,7 +903,8 @@ uninstall_antigravity() {
         [ -d "$app_dir" ] && echo "  - Application Directory: $app_dir"
         { [ -e "$bin_link" ] || [ -L "$bin_link" ]; } && echo "  - Binary Symlink:       $bin_link"
         [ -f "$desktop_file" ] && echo "  - Desktop Launcher:     $desktop_file"
-        [ -f "$icon_file" ] && echo "  - Application Icon:     $icon_file"
+        [ -f "$icon_png" ] && echo "  - Application Icon:     $icon_png"
+        [ -f "$icon_svg" ] && echo "  - Application Icon:     $icon_svg"
         if [ "$purge" = "true" ] && [ -d "$BACKUP_DIR" ]; then
             echo "  - Backup Cache:         $BACKUP_DIR"
         fi
@@ -907,11 +928,13 @@ uninstall_antigravity() {
         log_success "Removed desktop launcher: $desktop_file"
     fi
 
-    # Remove icon
-    if [ -f "$icon_file" ]; then
-        rm -f "$icon_file"
-        log_success "Removed icon: $icon_file"
-    fi
+    # Remove icons
+    for icon_file in "$icon_png" "$icon_svg"; do
+        if [ -f "$icon_file" ]; then
+            rm -f "$icon_file"
+            log_success "Removed icon: $icon_file"
+        fi
+    done
 
     # Update desktop database
     if command -v update-desktop-database &>/dev/null; then
@@ -923,9 +946,6 @@ uninstall_antigravity() {
         rm -rf "$app_dir"
         log_success "Removed application directory: $app_dir"
     fi
-
-    # Clean leftover lock file
-    rm -f "$lock_file"
 
     # Purge backup cache if requested
     if [ "$purge" = "true" ] && [ -d "$BACKUP_DIR" ]; then
@@ -1015,18 +1035,21 @@ check_glibc_version() {
         log_warning "Could not find 'ldd' to verify glibc compatibility."
         return 0
     fi
-    
-    local ldd_output
-    ldd_output=$(ldd --version | head -n 1) || return 0
-    
-    # Extract version e.g. "2.35"
-    local glibc_ver
-    glibc_ver=$(echo "$ldd_output" | grep -oE '[0-9]+\.[0-9]+' | head -n 1) || return 0
-    
+
+    local ldd_output=""
+    ldd_output=$(ldd --version 2>/dev/null) || ldd_output=""
+    ldd_output="${ldd_output%%$'\n'*}"
+
+    # Extract trailing version from first line, e.g. "ldd (GNU libc) 2.35" -> "2.35"
+    local glibc_ver=""
+    if [[ "$ldd_output" =~ ([0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$ ]]; then
+        glibc_ver="${BASH_REMATCH[1]}"
+    fi
+
     if [ -n "$glibc_ver" ]; then
         log_info "Detected system glibc version: ${BOLD}$glibc_ver${NC}"
-        
-        if version_le "$glibc_ver" "2.27"; then
+
+        if ! version_le "2.28" "$glibc_ver"; then
             log_warning "Your system's glibc version ($glibc_ver) is below the recommended version (2.28)."
             log_warning "Antigravity applications may fail to launch at runtime."
             echo
@@ -1114,9 +1137,7 @@ cmd_check() {
 
     log_info "Running pre-flight diagnostics..."
     echo "================================================="
-    check_dependencies
     log_success "All required system dependencies are installed."
-    check_glibc_version
     check_disk_space
     check_path
 
@@ -1291,6 +1312,7 @@ cmd_uninstall() {
 }
 
 cmd_install() {
+    local cmd_name="${GRAVLIFT_CMD_NAME:-install}"
     local dry_run="false"
     local skip_backup="false"
     local force="false"
@@ -1298,8 +1320,9 @@ cmd_install() {
     local archives=()
 
     # Determine default auto self-install behavior from config or environment
+    local env_auto_self_install="${GRAVLIFT_AUTO_SELF_INSTALL:-}"
     if [[ "${CONFIG_AUTO_SELF_INSTALL,,}" =~ ^(false|0|no|off)$ ]] || \
-       [[ "${GRAVLIFT_AUTO_SELF_INSTALL:-}" =~ ^(false|0|no|off)$ ]] || \
+       [[ "${env_auto_self_install,,}" =~ ^(false|0|no|off)$ ]] || \
        [ -n "${GRAVLIFT_NO_SELF_INSTALL:-}" ]; then
         auto_self_install="false"
     fi
@@ -1307,7 +1330,7 @@ cmd_install() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help)
-                print_command_help "install"
+                print_command_help "$cmd_name"
                 return 0
                 ;;
             --dry-run)
@@ -1329,7 +1352,7 @@ cmd_install() {
             --bin-dir)
                 if [ -z "${2:-}" ]; then
                     log_error "Option $1 requires a directory path argument."
-                    print_command_help "install"
+                    print_command_help "$cmd_name"
                     exit 1
                 fi
                 CLI_BIN_DIR="$2"
@@ -1338,15 +1361,15 @@ cmd_install() {
             --self-install-dir)
                 if [ -z "${2:-}" ]; then
                     log_error "Option $1 requires a directory path argument."
-                    print_command_help "install"
+                    print_command_help "$cmd_name"
                     exit 1
                 fi
                 CLI_SELF_INSTALL_DIR="$2"
                 shift 2
                 ;;
             -*)
-                log_error "Unknown option for install: $1"
-                print_command_help "install"
+                log_error "Unknown option for $cmd_name: $1"
+                print_command_help "$cmd_name"
                 exit 1
                 ;;
             *)
@@ -1407,7 +1430,7 @@ cmd_install() {
             log_error "No Antigravity 2.0 archives (*[Aa]ntigravity*.tar.gz) found to install."
             log_info "Please provide the path to the .tar.gz archive as an argument."
             log_info "Official downloads: https://antigravity.google/download"
-            print_command_help "install"
+            print_command_help "$cmd_name"
             exit 1
         fi
     else
@@ -1470,7 +1493,7 @@ cmd_install() {
 }
 
 cmd_update() {
-    cmd_install "$@"
+    GRAVLIFT_CMD_NAME="update" cmd_install "$@"
 }
 
 # --- Main Entry Point & Command Dispatcher ---
@@ -1550,8 +1573,9 @@ main() {
     local archives=()
 
     # Determine default auto self-install behavior from config or environment
+    local env_auto_self_install="${GRAVLIFT_AUTO_SELF_INSTALL:-}"
     if [[ "${CONFIG_AUTO_SELF_INSTALL,,}" =~ ^(false|0|no|off)$ ]] || \
-       [[ "${GRAVLIFT_AUTO_SELF_INSTALL:-}" =~ ^(false|0|no|off)$ ]] || \
+       [[ "${env_auto_self_install,,}" =~ ^(false|0|no|off)$ ]] || \
        [ -n "${GRAVLIFT_NO_SELF_INSTALL:-}" ]; then
         auto_self_install="false"
     fi

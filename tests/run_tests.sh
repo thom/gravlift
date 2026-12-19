@@ -101,13 +101,6 @@ set_mock_ldd() {
 #!/usr/bin/env bash
 if [ "\${1:-}" = "--version" ]; then
     echo "ldd (GNU libc) $glibc_ver"
-else
-    # Fallback to system ldd bypassing MOCK_BIN to prevent recursion
-    local sys_ldd
-    sys_ldd=\$(PATH="\${PATH//"$MOCK_BIN:"/}" type -P ldd || true)
-    if [ -n "\$sys_ldd" ]; then
-        "\$sys_ldd" "\$@"
-    fi
 fi
 EOF
     chmod +x "$MOCK_BIN/ldd"
@@ -192,23 +185,13 @@ EOF
         chmod +x "$app_dir/$exe_name"
     fi
 
-    # Write the mock executable that supports head-less Node execution (-e)
-    # for icon extraction and package.json reading inside app.asar.
+    # Write the mock executable that supports headless Node execution (-e)
+    # for reading package.json inside app.asar.
     cat > "$run_dir/$exe_name" <<EOF
 #!/usr/bin/env bash
-if [ "\${1:-}" = "-e" ]; then
-    # Headless Node simulation
-    if [[ "\$2" == *"fs.copyFileSync"* ]]; then
-        dest="\${4:-}"
-        if [ -n "\$dest" ]; then
-            mkdir -p "\$(dirname "\$dest")"
-            echo "mock icon data" > "\$dest"
-        fi
-        exit 0
-    elif [[ "\$*" == *"package.json"* ]]; then
-        echo "$version"
-        exit 0
-    fi
+if [ "\${1:-}" = "-e" ] && [[ "\$*" == *"package.json"* ]]; then
+    echo "$version"
+    exit 0
 fi
 echo "Mock Antigravity App executed"
 EOF
@@ -387,7 +370,7 @@ test_dependencies_missing() {
     local dep_bin="$SANDBOX_DIR/dep_bin"
     mkdir -p "$dep_bin"
     # Create symlinks to all dependencies in system PATH except 'tar'
-    for cmd in bash find cut uniq mktemp ln rm cp realpath; do
+    for cmd in bash find mktemp ln rm cp realpath; do
         local cmd_path
         cmd_path=$(type -p "$cmd" 2>/dev/null || echo "")
         if [ -n "$cmd_path" ]; then
@@ -523,7 +506,7 @@ test_clean_install() {
     assert_file_not_exists "$TEST_HOME/opt/antigravity/residual.txt"
 }
 
-# T11: GNOME launcher creation and icon extraction
+# T11: GNOME launcher creation and icon installation
 test_gnome_launcher() {
     create_mock_archive "antigravity" "$TEST_HOME/Downloads/Antigravity.tar.gz" "1.0.0"
     run_gravlift
@@ -534,7 +517,7 @@ test_gnome_launcher() {
     assert_file_exists "$desktop_file"
     assert_output_contains "Creating desktop launcher"
     
-    # Verify custom icon extracted/copied to ~/.local/share/icons/antigravity.png
+    # Verify custom icon copied to ~/.local/share/icons/antigravity.png
     assert_file_exists "$TEST_HOME/.local/share/icons/antigravity.png"
 }
 
@@ -575,7 +558,7 @@ test_trap_cleanup() {
     # Mock tar so that table-of-contents inspection (-tf) succeeds,
     # but extraction (-xzf) fails (simulating corrupted payload blocks).
     local real_tar
-    real_tar=$(which tar)
+    real_tar=$(type -p tar)
     cat > "$MOCK_BIN/tar" <<EOF
 #!/usr/bin/env bash
 if [[ "\$*" == *"-tf"* ]]; then
@@ -618,6 +601,7 @@ test_electron_version_fallback() {
     assert_success
     
     # Verify that version fallback successfully retrieved the version and completed installation
+    assert_output_contains "2.1.0"
     assert_file_exists "$TEST_HOME/opt/antigravity/antigravity"
 }
 
@@ -805,17 +789,20 @@ test_uninstall_all_with_purge() {
     run_gravlift "$archive"
     assert_success
 
-    # Setup mock backups and config
+    # Setup mock backups, gravlift config, and Antigravity user config (must be preserved)
     mkdir -p "$TEST_HOME/.cache/gravlift/backups"
     touch "$TEST_HOME/.cache/gravlift/backups/test.tar.gz"
     mkdir -p "$TEST_HOME/.config/gravlift"
     touch "$TEST_HOME/.config/gravlift/config"
+    mkdir -p "$TEST_HOME/.config/Antigravity"
+    touch "$TEST_HOME/.config/Antigravity/settings.json"
 
     run_gravlift --uninstall-all --purge -y
     assert_success
 
     assert_file_not_exists "$TEST_HOME/opt/antigravity/antigravity"
     assert_file_not_exists "$TEST_HOME/opt/gravlift/gravlift"
+    assert_file_exists "$TEST_HOME/.config/Antigravity/settings.json"
     if [ -L "$TEST_HOME/.local/bin/antigravity" ]; then
         echo -e "  ${RED}FAIL:${NC} Expected antigravity bin link to be deleted"
         return 1
@@ -958,12 +945,15 @@ test_subcommand_uninstall_all_purge() {
     touch "$TEST_HOME/.cache/gravlift/backups/test.tar.gz"
     mkdir -p "$TEST_HOME/.config/gravlift"
     touch "$TEST_HOME/.config/gravlift/config"
+    mkdir -p "$TEST_HOME/.config/Antigravity"
+    touch "$TEST_HOME/.config/Antigravity/settings.json"
 
     run_gravlift uninstall all --purge -y
     assert_success
 
     assert_file_not_exists "$TEST_HOME/opt/antigravity/antigravity"
     assert_file_not_exists "$TEST_HOME/opt/gravlift/gravlift"
+    assert_file_exists "$TEST_HOME/.config/Antigravity/settings.json"
     if [ -d "$TEST_HOME/.cache/gravlift/backups" ]; then
         echo -e "  ${RED}FAIL:${NC} Expected backups to be purged"
         return 1
@@ -1072,6 +1062,47 @@ test_reject_non_antigravity_archive() {
     assert_output_contains "Could not detect Antigravity 2.0 inside archive"
 }
 
+# T40: self-install preserves executable when SELF_INSTALL_DIR == BIN_DIR
+test_self_install_same_dir() {
+    local same_dir="$TEST_HOME/same_bin"
+    run_gravlift self-install --self-install-dir "$same_dir" --bin-dir "$same_dir"
+    assert_success
+
+    assert_file_exists "$same_dir/gravlift"
+    if [ -L "$same_dir/gravlift" ] || [ ! -x "$same_dir/gravlift" ]; then
+        echo -e "  ${RED}FAIL:${NC} Expected $same_dir/gravlift to be a regular executable file"
+        return 1
+    fi
+    local ver_out
+    ver_out=$("$same_dir/gravlift" --version)
+    if [[ "$ver_out" != *"gravlift v${GRAVLIFT_CURRENT_VERSION}"* ]]; then
+        echo -e "  ${RED}FAIL:${NC} Installed gravlift failed to execute when SELF_INSTALL_DIR == BIN_DIR"
+        return 1
+    fi
+}
+
+# T41: uninstall app removes installed SVG icon
+test_uninstall_svg_icon() {
+    local archive="$MOCK_ARCHIVES/Antigravity-svg-icon.tar.gz"
+    create_mock_archive "antigravity" "$archive" "2.1.0"
+    run_gravlift install "$archive"
+    assert_success
+
+    # Simulate an SVG application icon alongside the installation
+    echo "<svg/>" > "$TEST_HOME/.local/share/icons/antigravity.svg"
+
+    run_gravlift uninstall app -y
+    assert_success
+    assert_file_not_exists "$TEST_HOME/.local/share/icons/antigravity.svg"
+}
+
+# T42: 'gravlift update --help' prints update help
+test_update_help() {
+    run_gravlift update --help
+    assert_success
+    assert_output_contains "Usage: gravlift update"
+}
+
 # --- Main Test Execution ---
 
 echo -e "${BOLD}Starting gravlift test suite...${NC}"
@@ -1088,7 +1119,7 @@ run_test test_force_override "Override check using --force"
 run_test test_backup_created "Backup created before installation overwrite"
 run_test test_depth_routing "Nested shallow executable path-routing"
 run_test test_clean_install "Existing installs are cleaned completely"
-run_test test_gnome_launcher "GNOME launcher creation and app.asar icon extraction"
+run_test test_gnome_launcher "GNOME launcher creation and icon installation"
 run_test test_concurrency_lock "Concurrency PID locking protects install path"
 run_test test_disk_space_check "Pre-flight disk space warning check"
 run_test test_trap_cleanup "Temporary directory signal trap cleanup"
@@ -1117,6 +1148,9 @@ run_test test_self_install_version_upgrade "Self-install detects and upgrades ol
 run_test test_upgrade_across_binary_rename "Upgrades across binary rename (antigravity -> antigravity-app)"
 run_test test_large_archive_no_sigpipe "Large archive listing (>64 KB) avoids SIGPIPE in detect_app_type"
 run_test test_reject_non_antigravity_archive "Rejects non-Antigravity archive without resources payload"
+run_test test_self_install_same_dir "Self-install preserves executable when SELF_INSTALL_DIR == BIN_DIR"
+run_test test_uninstall_svg_icon "Uninstall app removes installed SVG icon"
+run_test test_update_help "Subcommand 'update --help' displays update usage"
 
 echo "================================================="
 echo -e "${BOLD}Test Suite Summary:${NC}"

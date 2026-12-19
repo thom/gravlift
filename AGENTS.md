@@ -31,7 +31,7 @@ Guidelines for AI coding agents working on `gravlift`.
 
 ## Architecture & Safety Invariants
 
-- **Standalone Script:** Keep all runtime logic inside `gravlift`. Do not introduce external runtime dependencies beyond standard system tools (`tar`, `find`, `cut`, `uniq`, `mktemp`, `ln`, `rm`, `cp`, `realpath`).
+- **Standalone Script:** Keep all runtime logic inside `gravlift`. Do not introduce external runtime dependencies beyond standard system tools (`tar`, `find`, `mktemp`, `ln`, `rm`, `cp`, `realpath`).
 - **Path Safety:** All destructive operations in `gravlift` must validate targets via `verify_safe_path()`. Never operate on `/`, `$HOME`, or unverified paths. User configuration (`~/.config/Antigravity`) must always be preserved during uninstallation.
 - **Hermetic Testing:** All tests in `tests/run_tests.sh` must execute strictly inside the temporary sandbox directory (`/tmp/tmp.XXXXXX`) with mocked `$HOME`, `$TMPDIR`, and `$PATH`. Always use `safe_rm_rf` in tests and ensure all tests pass (`make test` and `make check`) before proposing commits.
 
