@@ -23,7 +23,7 @@ BIN_DIR=""
 SELF_INSTALL_DIR=""
 DESKTOP_DIR="$HOME/.local/share/applications"
 BACKUP_DIR="$HOME/.cache/gravlift/backups"
-GRAVLIFT_VERSION="2.0.2"
+GRAVLIFT_VERSION="2.0.3"
 
 CLI_BIN_DIR=""
 CLI_SELF_INSTALL_DIR=""
@@ -341,10 +341,11 @@ check_dependencies() {
 # Detect Antigravity 2.0 inside a tarball by inspecting archive contents
 detect_app_type() {
     local tarball="$1"
-    
+
     local contents
     if contents=$(tar -tf "$tarball" 2>/dev/null); then
-        if echo "$contents" | grep -qE "(^|/)antigravity$"; then
+        if grep -E '^(\./)?([^/]+/)?antigravity(-app)?$' <<< "$contents" >/dev/null && \
+           grep -E '^(\./)?([^/]+/)?resources/(app\.asar|app-update\.yml|app/(package|product)\.json)$' <<< "$contents" >/dev/null; then
             echo "antigravity"
             return 0
         fi
@@ -352,6 +353,30 @@ detect_app_type() {
 
     echo "unknown"
     return 0
+}
+
+# Locate the main Antigravity executable inside an extracted or installed directory
+find_app_executable() {
+    local search_dir="$1"
+    [ -d "$search_dir" ] || return 0
+
+    local best=""
+    local min_depth=999
+    local line slashes depth
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        slashes="${line//[^\/]}"
+        depth="${#slashes}"
+        if [ "$depth" -lt "$min_depth" ] || \
+           { [ "$depth" -eq "$min_depth" ] && [ "$(basename "$line")" = "antigravity-app" ]; }; then
+            min_depth="$depth"
+            best="$line"
+        fi
+    done < <(find "$search_dir" -mindepth 1 \( -name resources -o -name locales -o -name node_modules \) -prune \
+        -o -type f \( -name "antigravity-app" -o -name "antigravity" \) -print 2>/dev/null)
+
+    echo "$best"
 }
 
 # Search for a suitable icon file in the app directory
@@ -473,8 +498,6 @@ get_gravlift_version() {
 # Get application version from package.json or product.json in target directory
 get_app_version() {
     local app_dir="$1"
-    local app_type="$2"
-    local exe_name="$3"
     
     local pkg_json=""
     
@@ -490,8 +513,9 @@ get_app_version() {
         sed -n '/"version":/ { s/.*"version":\s*"//; s/".*//; p; q; }' "$pkg_json" || echo "0.0.0"
     else
         # 2. Try executing the binary inside Electron's Node environment to read package.json inside app.asar
-        local exe_path="$app_dir/$exe_name"
-        if [ -f "$exe_path" ]; then
+        local exe_path
+        exe_path=$(find_app_executable "$app_dir")
+        if [ -n "$exe_path" ] && [ -f "$exe_path" ]; then
             local ver
             ver=$(ELECTRON_RUN_AS_NODE=true "$exe_path" -e "
                 try {
@@ -524,29 +548,20 @@ install_archive() {
     fi
 
     log_info "Analyzing archive: $(basename "$tarball")..."
-    local app_type
-    app_type=$(detect_app_type "$tarball")
-
-    if [ "$app_type" != "antigravity" ]; then
-        log_error "Could not detect Antigravity 2.0 inside archive: $(basename "$tarball")"
-        log_info "Make sure the file is an Antigravity 2.0 Linux archive."
-        log_info "Official downloads: https://antigravity.google/download"
-        return 1
-    fi
 
     local app_label="Antigravity 2.0"
     local folder_name="antigravity"
-    local exec_name="antigravity"
+    local bin_name="antigravity"
 
     log_info "Detected application: ${BOLD}$app_label${NC}"
 
     local target_dir="$INSTALL_PARENT/$folder_name"
-    local bin_link="$BIN_DIR/$exec_name"
+    local bin_link="$BIN_DIR/$bin_name"
 
     # --- Dry Run Short Circuit ---
     if [ "$dry_run" = "true" ]; then
         log_info "[DRY-RUN] Would extract $(basename "$tarball"), compare versions, backup, clean, and install to $target_dir"
-        log_info "[DRY-RUN] Would symlink $target_dir/$exec_name -> $bin_link"
+        log_info "[DRY-RUN] Would symlink detected executable in $target_dir -> $bin_link"
         log_info "[DRY-RUN] Would generate GNOME desktop entry."
         log_info "[DRY-RUN] Would install 'gravlift' management tool to $SELF_INSTALL_DIR and link to $BIN_DIR/gravlift"
         return 0
@@ -572,34 +587,28 @@ install_archive() {
 
     # Find the actual executable location in the extracted files (picking the shallowest path to avoid bin/ scripts)
     local found_exe=""
-    local min_depth=999
-    while IFS= read -r line; do
-        [ -z "$line" ] && continue
-        local slashes="${line//[^\/]}"
-        local depth="${#slashes}"
-        if [ "$depth" -lt "$min_depth" ]; then
-            min_depth="$depth"
-            found_exe="$line"
-        fi
-    done < <(find "$temp_extract_dir" -type f -name "$exec_name")
-    
+    found_exe=$(find_app_executable "$temp_extract_dir")
+
     if [ -z "$found_exe" ]; then
-        log_error "Could not find the executable '$exec_name' inside the archive."
+        log_error "Could not find the Antigravity executable inside the archive."
         rm -rf "$temp_extract_dir"
         return 1
     fi
-    
-    # Determine the root of the app inside the archive
+
+    # Determine the root of the app and executable name inside the archive
     local app_src_root
     app_src_root=$(dirname "$found_exe")
+    local exec_name
+    exec_name=$(basename "$found_exe")
+    log_info "Detected executable: ${BOLD}$exec_name${NC}"
 
     # --- 2. Version Comparison Check ---
     local new_version
-    new_version=$(get_app_version "$app_src_root" "$app_type" "$exec_name")
-    
+    new_version=$(get_app_version "$app_src_root")
+
     local installed_version="0.0.0"
     if [ -d "$target_dir" ]; then
-        installed_version=$(get_app_version "$target_dir" "$app_type" "$exec_name")
+        installed_version=$(get_app_version "$target_dir")
     fi
 
     log_info "Archive version: ${BOLD}$new_version${NC}"
@@ -668,7 +677,7 @@ install_archive() {
 
     # --- 6. Icons and Desktop Launcher ---
     local icon_path=""
-    icon_path=$(find_app_icon "$target_dir" "$exec_name" "code")
+    icon_path=$(find_app_icon "$target_dir" "$bin_name" "code")
     
     if [ -z "$icon_path" ]; then
         # Check if we can extract it from app.asar (for packaged Electron apps)
@@ -1350,7 +1359,7 @@ cmd_install() {
     BIN_DIR=$(resolve_bin_dir)
     SELF_INSTALL_DIR=$(resolve_self_install_dir)
 
-    # Auto-detection if no archives provided
+    # Auto-detection if no archives provided; otherwise validate explicit arguments
     if [ ${#archives[@]} -eq 0 ]; then
         local downloads_dir="$HOME/Downloads"
         if command -v xdg-user-dir &>/dev/null; then
@@ -1358,22 +1367,21 @@ cmd_install() {
         fi
 
         log_info "No archives specified. Scanning current directory and $downloads_dir for archives..."
-        
-        # Check current directory
-        while IFS= read -r -d '' file; do
-            if [ "$(detect_app_type "$file")" = "antigravity" ]; then
-                archives+=("$file")
-            fi
-        done < <(find . -maxdepth 1 -type f -iname "*antigravity*.tar.gz" -print0 2>/dev/null)
 
-        # Check Downloads directory
-        if [ -d "$downloads_dir" ]; then
+        local scan_dirs=(".")
+        if [ -d "$downloads_dir" ] && [ "$(realpath .)" != "$(realpath "$downloads_dir")" ]; then
+            scan_dirs+=("$downloads_dir")
+        fi
+
+        for dir in "${scan_dirs[@]}"; do
             while IFS= read -r -d '' file; do
                 if [ "$(detect_app_type "$file")" = "antigravity" ]; then
                     archives+=("$file")
+                else
+                    log_warning "Skipped '$(basename "$file")': not recognized as an Antigravity 2.0 archive."
                 fi
-            done < <(find "$downloads_dir" -maxdepth 1 -type f -iname "*antigravity*.tar.gz" -print0 2>/dev/null)
-        fi
+            done < <(find "$dir" -maxdepth 1 -type f -iname "*antigravity*.tar.gz" -print0 2>/dev/null)
+        done
 
         # Remove duplicates
         if [ ${#archives[@]} -gt 0 ]; then
@@ -1394,42 +1402,35 @@ cmd_install() {
             done
             archives=("${unique_archives[@]}")
         fi
-    fi
 
-    if [ ${#archives[@]} -eq 0 ]; then
-        log_error "No Antigravity 2.0 archives (*[Aa]ntigravity*.tar.gz) found to install."
-        log_info "Please provide the path to the .tar.gz archive as an argument."
-        log_info "Official downloads: https://antigravity.google/download"
-        print_command_help "install"
-        exit 1
+        if [ ${#archives[@]} -eq 0 ]; then
+            log_error "No Antigravity 2.0 archives (*[Aa]ntigravity*.tar.gz) found to install."
+            log_info "Please provide the path to the .tar.gz archive as an argument."
+            log_info "Official downloads: https://antigravity.google/download"
+            print_command_help "install"
+            exit 1
+        fi
+    else
+        for archive in "${archives[@]}"; do
+            if [ ! -f "$archive" ]; then
+                log_error "Archive file not found: $archive"
+                exit 1
+            fi
+            if [ "$(detect_app_type "$archive")" != "antigravity" ]; then
+                log_error "Could not detect Antigravity 2.0 inside archive: $(basename "$archive")"
+                log_info "Make sure the file is an Antigravity 2.0 Linux archive."
+                log_info "Official downloads: https://antigravity.google/download"
+                exit 1
+            fi
+        done
     fi
 
     log_info "Found ${#archives[@]} archive(s) to process."
     echo "-------------------------------------------------"
 
-    # Validate archives: must be Antigravity 2.0 and at most one archive
-    local antigravity_archives=()
-
-    for archive in "${archives[@]}"; do
-        if [ ! -f "$archive" ]; then
-            log_error "Archive file not found: $archive"
-            exit 1
-        fi
-        local app_type
-        app_type=$(detect_app_type "$archive")
-        if [ "$app_type" = "antigravity" ]; then
-            antigravity_archives+=("$archive")
-        else
-            log_error "Could not detect Antigravity 2.0 inside archive: $(basename "$archive")"
-            log_info "Make sure the file is an Antigravity 2.0 Linux archive."
-            log_info "Official downloads: https://antigravity.google/download"
-            exit 1
-        fi
-    done
-
-    if [ ${#antigravity_archives[@]} -gt 1 ]; then
+    if [ ${#archives[@]} -gt 1 ]; then
         log_error "Multiple archives found for Antigravity 2.0:"
-        for arc in "${antigravity_archives[@]}"; do
+        for arc in "${archives[@]}"; do
             echo "  - $arc"
         done
         log_error "Installation aborted: Please specify at most one archive for Antigravity 2.0."

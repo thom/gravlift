@@ -160,9 +160,9 @@ reset_mocks() {
 
 # --- Mock Archive Generator ---
 
-# Creates a mock application tarball (e.g. "antigravity" or foreign app)
+# Creates a mock application tarball (e.g. "antigravity", "antigravity-app", or foreign app)
 create_mock_archive() {
-    local type="$1"       # executable name (e.g. "antigravity" or "other-app")
+    local type="$1"       # executable name (e.g. "antigravity", "antigravity-app", or "other-app")
     local dest_path="$2"  # output archive path
     local version="$3"    # version inside package.json
     local layout="${4:-standard}" # "standard", "nested", or "no-json"
@@ -198,15 +198,16 @@ EOF
 #!/usr/bin/env bash
 if [ "\${1:-}" = "-e" ]; then
     # Headless Node simulation
-    # If it contains fs.copyFileSync, extract destination path and create empty mock png
     if [[ "\$2" == *"fs.copyFileSync"* ]]; then
-        dest=\$(echo "\$2" | grep -oE "'[^']+\.png'" | tail -n 1 | tr -d "'")
+        dest="\${4:-}"
         if [ -n "\$dest" ]; then
             mkdir -p "\$(dirname "\$dest")"
             echo "mock icon data" > "\$dest"
         fi
-    elif [[ "\$2" == *"package.json"* ]]; then
+        exit 0
+    elif [[ "\$*" == *"package.json"* ]]; then
         echo "$version"
+        exit 0
     fi
 fi
 echo "Mock Antigravity App executed"
@@ -225,8 +226,8 @@ EOF
 EOF
     fi
 
-    # If it's standard Antigravity, also create a mock app.asar file to test asar fallback logic
-    if [ "$type" = "antigravity" ]; then
+    # If it's Antigravity, also create a mock app.asar and icon
+    if [[ "$type" == antigravity* ]]; then
         mkdir -p "$app_dir/resources"
         echo "mock app.asar content" > "$app_dir/resources/app.asar"
         # We can also put a mock icon in the resources directory
@@ -1004,6 +1005,73 @@ EOF
     assert_output_contains "Installed gravlift is already up to date (v${GRAVLIFT_CURRENT_VERSION})"
 }
 
+# T37: Upgrade across binary rename (antigravity -> antigravity-app) using Electron version fallback
+test_upgrade_across_binary_rename() {
+    # 1. Install older archive using legacy 'antigravity' binary (no package.json on disk)
+    local old_archive="$MOCK_ARCHIVES/Antigravity-old.tar.gz"
+    create_mock_archive "antigravity" "$old_archive" "2.0.0" "no-json"
+    run_gravlift install "$old_archive"
+    assert_success
+    assert_link_exists "$TEST_HOME/.local/bin/antigravity" "$TEST_HOME/opt/antigravity/antigravity"
+
+    # 2. Attempting to install same version with new binary name should fail without --force
+    local same_archive="$MOCK_ARCHIVES/Antigravity-same.tar.gz"
+    create_mock_archive "antigravity-app" "$same_archive" "2.0.0" "no-json"
+    run_gravlift install "$same_archive"
+    assert_failure 1
+    assert_output_contains "is not newer than installed version"
+
+    # 3. Auto-upgrading to newer 'antigravity-app' archive via Downloads succeeds and updates symlink
+    create_mock_archive "antigravity-app" "$TEST_HOME/Downloads/Antigravity.tar.gz" "2.1.0" "no-json"
+    run_gravlift update
+    assert_success
+    assert_file_exists "$TEST_HOME/opt/antigravity/antigravity-app"
+    assert_file_not_exists "$TEST_HOME/opt/antigravity/antigravity"
+    assert_link_exists "$TEST_HOME/.local/bin/antigravity" "$TEST_HOME/opt/antigravity/antigravity-app"
+}
+
+# T38: Large archive listing (>64 KB) does not trigger SIGPIPE failure in detect_app_type
+test_large_archive_no_sigpipe() {
+    local temp_build_dir
+    temp_build_dir=$(mktemp -d "$MOCK_TMP/large_tar.XXXXXX")
+    local app_dir="$temp_build_dir/Antigravity-x64"
+    mkdir -p "$app_dir/resources/pad"
+    : > "$app_dir/antigravity-app"
+    : > "$app_dir/resources/app.asar"
+    touch "$app_dir/resources/pad/padding_filename_exceeding_64kb_pipe_buffer_"{0001..1000}.js
+
+    # Explicit tar arg order guarantees antigravity-app is archived before the >64 KB padding
+    tar -czf "$TEST_HOME/Downloads/Antigravity-large.tar.gz" -C "$temp_build_dir" \
+        Antigravity-x64/antigravity-app Antigravity-x64/resources/app.asar Antigravity-x64/resources/pad
+    safe_rm_rf "$temp_build_dir"
+
+    run_gravlift update --dry-run
+    assert_success
+    assert_output_contains "Found 1 archive(s) to process"
+    assert_output_contains "Antigravity-large.tar.gz"
+}
+
+# T39: Non-Antigravity archive without resources/ payload is rejected
+test_reject_non_antigravity_archive() {
+    local temp_build_dir
+    temp_build_dir=$(mktemp -d "$MOCK_TMP/non_electron.XXXXXX")
+    mkdir -p "$temp_build_dir/pkg"
+    : > "$temp_build_dir/pkg/antigravity"
+
+    local bad_archive="$TEST_HOME/Downloads/Antigravity-source.tar.gz"
+    tar -czf "$bad_archive" -C "$temp_build_dir" pkg
+    safe_rm_rf "$temp_build_dir"
+
+    run_gravlift update --dry-run
+    assert_failure 1
+    assert_output_contains "Skipped"
+    assert_output_contains "No Antigravity 2.0 archives"
+
+    run_gravlift install "$bad_archive"
+    assert_failure 1
+    assert_output_contains "Could not detect Antigravity 2.0 inside archive"
+}
+
 # --- Main Test Execution ---
 
 echo -e "${BOLD}Starting gravlift test suite...${NC}"
@@ -1046,6 +1114,9 @@ run_test test_subcommand_self_install "Subcommand 'self-install' installs gravli
 run_test test_subcommand_uninstall_targets "Subcommand 'uninstall app' and 'uninstall self'"
 run_test test_subcommand_uninstall_all_purge "Subcommand 'uninstall all --purge -y' cleans everything"
 run_test test_self_install_version_upgrade "Self-install detects and upgrades older installed versions of gravlift"
+run_test test_upgrade_across_binary_rename "Upgrades across binary rename (antigravity -> antigravity-app)"
+run_test test_large_archive_no_sigpipe "Large archive listing (>64 KB) avoids SIGPIPE in detect_app_type"
+run_test test_reject_non_antigravity_archive "Rejects non-Antigravity archive without resources payload"
 
 echo "================================================="
 echo -e "${BOLD}Test Suite Summary:${NC}"
