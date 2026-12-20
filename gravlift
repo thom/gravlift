@@ -22,7 +22,7 @@ BIN_DIR=""
 SELF_INSTALL_DIR=""
 DESKTOP_DIR="$HOME/.local/share/applications"
 BACKUP_DIR="$HOME/.cache/gravlift/backups"
-GRAVLIFT_VERSION="2.0.3"
+GRAVLIFT_VERSION="3.0.0"
 
 CLI_BIN_DIR=""
 CLI_SELF_INSTALL_DIR=""
@@ -197,16 +197,9 @@ Commands:
   version                    Display gravlift script version
   help [command]             Show help documentation for gravlift or a command
 
-Global Options:
+Options:
   -h, --help                 Show this help message
   -v, --version              Show script version
-  --dry-run                  Simulate actions without modifying files
-  --bin-dir <dir>            Override user bin directory (default: ~/.local/bin)
-  --self-install-dir <dir>   Override self-install directory (default: ~/opt/gravlift)
-
-Legacy Compatibility:
-  Direct invocations and legacy flags (e.g. '$prog archive.tar.gz',
-  '--self-install', '--uninstall', '--dry-run') are fully supported.
 
 Run '$prog help <command>' for detailed options on a specific command.
 EOF
@@ -330,6 +323,7 @@ log_error() {
 # Dependency check
 check_dependencies() {
     local missing=()
+    local cmd
     for cmd in tar find mktemp ln rm cp realpath; do
         if ! command -v "$cmd" &>/dev/null; then
             missing+=("$cmd")
@@ -866,6 +860,7 @@ uninstall_antigravity() {
     fi
 
     # Remove icons
+    local icon_file
     for icon_file in "$icon_png" "$icon_svg"; do
         if [ -f "$icon_file" ]; then
             rm -f "$icon_file"
@@ -1078,7 +1073,9 @@ cmd_check() {
 
     log_info "Running pre-flight diagnostics..."
     echo "================================================="
+    check_dependencies
     log_success "All required system dependencies are installed."
+    check_glibc_version
     check_disk_space
     check_path
 
@@ -1162,15 +1159,15 @@ cmd_uninstall() {
                 print_command_help "uninstall"
                 return 0
                 ;;
-            app|antigravity)
+            app)
                 target="app"
                 shift
                 ;;
-            self|gravlift)
+            self)
                 target="self"
                 shift
                 ;;
-            all|everything)
+            all)
                 target="all"
                 shift
                 ;;
@@ -1270,7 +1267,7 @@ cmd_install() {
                 force="true"
                 shift
                 ;;
-            --no-self-install|--no-install-self)
+            --no-self-install)
                 auto_self_install="false"
                 shift
                 ;;
@@ -1309,6 +1306,7 @@ cmd_install() {
         log_info "No archives specified. Scanning current directory and $downloads_dir for archives..."
 
         local scan_dirs=(".")
+        local dir file
         if [ -d "$downloads_dir" ] && [ "$(realpath .)" != "$(realpath "$downloads_dir")" ]; then
             scan_dirs+=("$downloads_dir")
         fi
@@ -1331,6 +1329,7 @@ cmd_install() {
             exit 1
         fi
     else
+        local archive
         for archive in "${archives[@]}"; do
             if [ ! -f "$archive" ]; then
                 log_error "Archive file not found: $archive"
@@ -1350,6 +1349,7 @@ cmd_install() {
 
     if [ ${#archives[@]} -gt 1 ]; then
         log_error "Multiple archives found for Antigravity 2.0:"
+        local arc
         for arc in "${archives[@]}"; do
             echo "  - $arc"
         done
@@ -1394,187 +1394,66 @@ cmd_update() {
 # --- Main Entry Point & Command Dispatcher ---
 
 main() {
+    # Empty invocation defaults to update (scans downloads)
+    if [ $# -eq 0 ]; then
+        set -- update
+    fi
+
+    # Fast, read-only commands: no banner, no lock, no dependency/glibc checks
+    case "$1" in
+        -h|--help|help)
+            shift
+            cmd_help "$@"
+            return 0
+            ;;
+        -v|--version|version)
+            cmd_version
+            return 0
+            ;;
+    esac
+
+    # Subcommand --help short-circuit: no banner or lock
+    case "$1" in
+        install|update|self-install|uninstall|check)
+            if [ "${2:-}" = "-h" ] || [ "${2:-}" = "--help" ]; then
+                print_command_help "$1"
+                return 0
+            fi
+            ;;
+    esac
+
     # Register trap handler for temporary files and locking cleanup
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    print_banner
-
-    check_dependencies
-    
-    # Establish concurrency lock
-    acquire_lock
-
-    # Pre-flight checks
-    check_glibc_version
-
-    # Load configuration
-    load_config
-
-    # Check for empty invocation -> default to update (scans downloads)
-    if [ $# -eq 0 ]; then
-        cmd_update
-        return 0
-    fi
-
-    # Check for top-level subcommands
     case "$1" in
-        install)
-            shift
-            cmd_install "$@"
-            return 0
-            ;;
-        update)
-            shift
-            cmd_update "$@"
-            return 0
-            ;;
-        self-install)
-            shift
-            cmd_self_install "$@"
-            return 0
-            ;;
-        uninstall)
-            shift
-            cmd_uninstall "$@"
-            return 0
-            ;;
         check)
+            print_banner
+            load_config
             shift
             cmd_check "$@"
-            return 0
             ;;
-        version)
-            cmd_version
-            return 0
-            ;;
-        help)
+        install|update|self-install|uninstall)
+            local cmd="$1"
             shift
-            cmd_help "$@"
-            return 0
+            print_banner
+            check_dependencies
+            acquire_lock
+            load_config
+            case "$cmd" in
+                install) cmd_install "$@" ;;
+                update) cmd_update "$@" ;;
+                self-install) cmd_self_install "$@" ;;
+                uninstall) cmd_uninstall "$@" ;;
+            esac
+            ;;
+        *)
+            log_error "Unknown command: $1"
+            print_usage
+            exit 1
             ;;
     esac
-
-    # Backward compatibility: Parse legacy flags and options
-    local dry_run="false"
-    local skip_backup="false"
-    local force="false"
-    local self_install_only="false"
-    local auto_self_install="true"
-    local uninstall_mode=""
-    local purge_mode="false"
-    YES_MODE="false"
-    local archives=()
-
-    # Determine default auto self-install behavior from config or environment
-    local env_auto_self_install="${GRAVLIFT_AUTO_SELF_INSTALL:-}"
-    if [[ "${CONFIG_AUTO_SELF_INSTALL,,}" =~ ^(false|0|no|off)$ ]] || \
-       [[ "${env_auto_self_install,,}" =~ ^(false|0|no|off)$ ]] || \
-       [ -n "${GRAVLIFT_NO_SELF_INSTALL:-}" ]; then
-        auto_self_install="false"
-    fi
-
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            -h|--help)
-                print_usage
-                exit 0
-                ;;
-            -v|--version)
-                cmd_version
-                exit 0
-                ;;
-            --dry-run)
-                dry_run="true"
-                shift
-                ;;
-            --skip-backup)
-                skip_backup="true"
-                shift
-                ;;
-            --force)
-                force="true"
-                shift
-                ;;
-            --self-install|--install-self)
-                self_install_only="true"
-                shift
-                ;;
-            --no-self-install|--no-install-self)
-                auto_self_install="false"
-                shift
-                ;;
-            --uninstall)
-                uninstall_mode="app"
-                shift
-                ;;
-            --uninstall-self)
-                uninstall_mode="self"
-                shift
-                ;;
-            --uninstall-all)
-                uninstall_mode="all"
-                shift
-                ;;
-            --purge)
-                purge_mode="true"
-                shift
-                ;;
-            -y|--yes)
-                YES_MODE="true"
-                shift
-                ;;
-            --self-install-dir)
-                require_dir_arg "$1" "${2:-}"
-                CLI_SELF_INSTALL_DIR="$2"
-                shift 2
-                ;;
-            --bin-dir)
-                require_dir_arg "$1" "${2:-}"
-                CLI_BIN_DIR="$2"
-                shift 2
-                ;;
-            -*)
-                log_error "Unknown option: $1"
-                print_usage
-                exit 1
-                ;;
-            *)
-                archives+=("$1")
-                shift
-                ;;
-        esac
-    done
-
-    # Route legacy mode flags to subcommand handlers
-    if [ -n "$uninstall_mode" ]; then
-        local uninstall_args=("$uninstall_mode")
-        [ "$dry_run" = "true" ] && uninstall_args+=("--dry-run")
-        [ "$purge_mode" = "true" ] && uninstall_args+=("--purge")
-        [ "$YES_MODE" = "true" ] && uninstall_args+=("-y")
-        cmd_uninstall "${uninstall_args[@]}"
-        return 0
-    fi
-
-    if [ "$self_install_only" = "true" ]; then
-        local self_args=()
-        [ "$dry_run" = "true" ] && self_args+=("--dry-run")
-        cmd_self_install "${self_args[@]}"
-        return 0
-    fi
-
-    # Forward remaining options & archives to cmd_install
-    local install_args=()
-    [ "$dry_run" = "true" ] && install_args+=("--dry-run")
-    [ "$skip_backup" = "true" ] && install_args+=("--skip-backup")
-    [ "$force" = "true" ] && install_args+=("--force")
-    [ "$auto_self_install" = "false" ] && install_args+=("--no-self-install")
-    if [ ${#archives[@]} -gt 0 ]; then
-        install_args+=("${archives[@]}")
-    fi
-
-    cmd_install "${install_args[@]}"
 }
 
 main "$@"

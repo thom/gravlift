@@ -255,6 +255,16 @@ assert_output_contains() {
     return 0
 }
 
+assert_output_not_contains() {
+    local substring="$1"
+    if [[ "$LAST_OUTPUT" == *"$substring"* ]]; then
+        echo -e "  ${RED}FAIL:${NC} Output should NOT contain text: '${substring}'"
+        echo -e "  Output was:\n$LAST_OUTPUT"
+        return 1
+    fi
+    return 0
+}
+
 assert_file_exists() {
     local file="$1"
     if [ ! -f "$file" ]; then
@@ -349,22 +359,50 @@ run_test() {
 
 # --- Test Cases ---
 
-# T1: Help option output
+# Help option and subcommands output usage without banner or lock side effects
 test_help() {
     run_gravlift --help
     assert_success
     assert_output_contains "Usage:"
-    assert_output_contains "Installer/Updater"
+    assert_output_contains "Commands:"
+    assert_output_not_contains "Installer/Updater"
+    assert_not_exists "$TEST_HOME/.cache/gravlift"
+
+    run_gravlift help
+    assert_success
+    assert_output_contains "Commands:"
+    assert_output_contains "install [archive.tar.gz]"
+    assert_output_not_contains "Installer/Updater"
+    assert_not_exists "$TEST_HOME/.cache/gravlift"
+
+    run_gravlift help install
+    assert_success
+    assert_output_contains "Usage: gravlift install [options] [archive.tar.gz]"
+
+    run_gravlift help uninstall
+    assert_success
+    assert_output_contains "Usage: gravlift uninstall [target] [options]"
+
+    run_gravlift update --help
+    assert_success
+    assert_output_contains "Usage: gravlift update"
+    assert_output_not_contains "Installer/Updater"
+    assert_not_exists "$TEST_HOME/.cache/gravlift"
 }
 
-# T2: Unknown CLI options fail
+# Unknown top-level commands and subcommand options fail
 test_unknown_option() {
     run_gravlift --non-existent-option
+    assert_failure 1
+    assert_output_contains "Unknown command"
+    assert_not_exists "$TEST_HOME/.cache/gravlift"
+
+    run_gravlift install --non-existent-option
     assert_failure 1
     assert_output_contains "Unknown option"
 }
 
-# T3: Command dependencies check fails when dependency is missing
+# Command dependencies check fails when dependency is missing
 test_dependencies_missing() {
     local dep_bin="$MOCK_TMP/dep_bin"
     mkdir -p "$dep_bin"
@@ -379,7 +417,7 @@ test_dependencies_missing() {
     # We do NOT symlink tar
     # Now run gravlift with PATH set to ONLY dep_bin and MOCK_BIN
     set +e
-    PATH="$MOCK_BIN:$dep_bin" bash "$GRAVLIFT_PATH" --help > "$LAST_OUTPUT_FILE" 2>&1
+    PATH="$MOCK_BIN:$dep_bin" bash "$GRAVLIFT_PATH" check > "$LAST_OUTPUT_FILE" 2>&1
     LAST_EXIT_CODE=$?
     set -e
     LAST_OUTPUT=$(cat "$LAST_OUTPUT_FILE")
@@ -388,7 +426,7 @@ test_dependencies_missing() {
     assert_output_contains "Missing required command dependencies"
 }
 
-# T4: Auto-detection (custom XDG user dir)
+# Auto-detection (custom XDG user dir)
 test_auto_detection() {
     local custom_download="$TEST_HOME/custom_inbox"
     mkdir -p "$custom_download"
@@ -402,7 +440,7 @@ test_auto_detection() {
     set_mock_xdg_user_dir "$custom_download"
     
     # Run in dry run
-    run_gravlift --dry-run
+    run_gravlift update --dry-run
     assert_success
     assert_output_contains "Found 1 archive(s) to process"
     assert_output_contains "Antigravity.tar.gz"
@@ -449,7 +487,7 @@ test_force_override() {
     
     # 2. Downgrade to 1.0.0 with --force (succeeds)
     create_mock_archive "antigravity" "$TEST_HOME/Downloads/Antigravity.tar.gz" "1.0.0"
-    run_gravlift --force
+    run_gravlift update --force
     assert_success
     assert_output_contains "forcing installation as requested"
 }
@@ -570,7 +608,7 @@ exec "$real_tar" "\$@"
 EOF
     chmod +x "$MOCK_BIN/tar"
     
-    run_gravlift "$archive"
+    run_gravlift install "$archive"
     assert_failure 1
     assert_output_contains "Failed to extract tarball archive"
     
@@ -584,15 +622,19 @@ EOF
     fi
 }
 
-# Version flag and subcommand output script version
+# Version flag and subcommand output script version without banner or lock side effects
 test_version_flag() {
     run_gravlift --version
     assert_success
     assert_output_contains "gravlift v${GRAVLIFT_CURRENT_VERSION}"
+    assert_output_not_contains "Installer/Updater"
+    assert_not_exists "$TEST_HOME/.cache/gravlift"
 
     run_gravlift version
     assert_success
     assert_output_contains "gravlift v${GRAVLIFT_CURRENT_VERSION}"
+    assert_output_not_contains "Installer/Updater"
+    assert_not_exists "$TEST_HOME/.cache/gravlift"
 }
 
 # T16: Version fallback to Electron Node execution when package.json is packaged inside app.asar
@@ -608,36 +650,12 @@ test_electron_version_fallback() {
     assert_file_exists "$TEST_HOME/opt/antigravity/antigravity"
 }
 
-# T17: Self-installation default to ~/opt/gravlift and link to ~/.local/bin
-test_self_install_default() {
-    run_gravlift --self-install
-    assert_success
-    
-    # Assert script is installed in ~/opt/gravlift/gravlift and is executable
-    assert_file_exists "$TEST_HOME/opt/gravlift/gravlift"
-    if [ ! -x "$TEST_HOME/opt/gravlift/gravlift" ]; then
-        echo -e "  ${RED}FAIL:${NC} Expected $TEST_HOME/opt/gravlift/gravlift to be executable"
-        return 1
-    fi
-    
-    # Assert symlink in ~/.local/bin/gravlift points to ~/opt/gravlift/gravlift
-    assert_link_exists "$TEST_HOME/.local/bin/gravlift" "$TEST_HOME/opt/gravlift/gravlift"
-    
-    # Verify that the installed symlink works by running --version
-    local ver_out
-    ver_out=$("$TEST_HOME/.local/bin/gravlift" --version)
-    if [[ "$ver_out" != *"gravlift v${GRAVLIFT_CURRENT_VERSION}"* ]]; then
-        echo -e "  ${RED}FAIL:${NC} Installed symlink failed to execute correctly"
-        return 1
-    fi
-}
-
-# T18: Self-installation with CLI directory overrides
+# Self-installation with CLI directory overrides
 test_self_install_cli_overrides() {
     local custom_install="$TEST_HOME/custom/tools/gravlift"
     local custom_bin="$TEST_HOME/custom/bin"
     
-    run_gravlift --self-install --self-install-dir "$custom_install" --bin-dir "$custom_bin"
+    run_gravlift self-install --self-install-dir "$custom_install" --bin-dir "$custom_bin"
     assert_success
     
     assert_file_exists "$custom_install/gravlift"
@@ -646,19 +664,19 @@ test_self_install_cli_overrides() {
     assert_output_contains "Symlink created: $custom_bin/gravlift -> $custom_install/gravlift"
 }
 
-# T19: Self-installation dynamically discovers bin directory via systemd-path
+# Self-installation dynamically discovers bin directory via systemd-path
 test_self_install_dynamic_systemd_path() {
     local custom_sys_bin="$TEST_HOME/systemd_detected_bin"
     set_mock_systemd_path "$custom_sys_bin"
     
-    run_gravlift --self-install
+    run_gravlift self-install
     assert_success
     
     assert_file_exists "$TEST_HOME/opt/gravlift/gravlift"
     assert_link_exists "$custom_sys_bin/gravlift" "$TEST_HOME/opt/gravlift/gravlift"
 }
 
-# T20: Self-installation respects ~/.config/gravlift/config
+# Self-installation respects ~/.config/gravlift/config
 test_self_install_config_file() {
     local config_dir="$TEST_HOME/.config/gravlift"
     mkdir -p "$config_dir"
@@ -669,19 +687,19 @@ SELF_INSTALL_DIR=~/my_tools/gravlift
 BIN_DIR=~/my_bin
 EOF
 
-    run_gravlift --self-install
+    run_gravlift self-install
     assert_success
     
     assert_file_exists "$TEST_HOME/my_tools/gravlift/gravlift"
     assert_link_exists "$TEST_HOME/my_bin/gravlift" "$TEST_HOME/my_tools/gravlift/gravlift"
 }
 
-# T21: Self-installation opt-out via --no-self-install CLI flag
+# Self-installation opt-out via --no-self-install CLI flag
 test_self_install_opt_out_flag() {
-    local archive="$MOCK_ARCHIVES/Antigravity-test-opt-out.tar.gz"
+    local archive="$MOCK_ARCHIVES/Antigravity.tar.gz"
     create_mock_archive "antigravity" "$archive" "2.1.0"
 
-    run_gravlift --no-self-install "$archive"
+    run_gravlift install --no-self-install "$archive"
     assert_success
 
     # Antigravity itself should be installed and linked
@@ -694,7 +712,7 @@ test_self_install_opt_out_flag() {
     assert_output_contains "Skipping gravlift self-installation (opted out"
 }
 
-# T22: Self-installation opt-out via config file AUTO_SELF_INSTALL=false
+# Self-installation opt-out via config file AUTO_SELF_INSTALL=false
 test_self_install_opt_out_config() {
     local config_dir="$TEST_HOME/.config/gravlift"
     mkdir -p "$config_dir"
@@ -702,10 +720,10 @@ test_self_install_opt_out_config() {
 AUTO_SELF_INSTALL=false
 EOF
 
-    local archive="$MOCK_ARCHIVES/Antigravity-test-opt-out-cfg.tar.gz"
+    local archive="$MOCK_ARCHIVES/Antigravity.tar.gz"
     create_mock_archive "antigravity" "$archive" "2.1.0"
 
-    run_gravlift "$archive"
+    run_gravlift install "$archive"
     assert_success
 
     # Antigravity should be installed
@@ -717,35 +735,15 @@ EOF
     assert_output_contains "Skipping gravlift self-installation (opted out"
 }
 
-# T23: Uninstall Antigravity application, symlink, launcher, and icon
-test_uninstall_antigravity() {
-    local archive="$MOCK_ARCHIVES/Antigravity-test-uninstall.tar.gz"
-    create_mock_archive "antigravity" "$archive" "2.1.0"
-    
-    run_gravlift "$archive"
-    assert_success
-    assert_file_exists "$TEST_HOME/opt/antigravity/antigravity"
-    assert_link_exists "$TEST_HOME/.local/bin/antigravity"
-
-    run_gravlift --uninstall -y
-    assert_success
-    
-    assert_not_exists "$TEST_HOME/opt/antigravity"
-    assert_not_exists "$TEST_HOME/.local/bin/antigravity"
-    assert_not_exists "$TEST_HOME/.local/share/applications/antigravity.desktop"
-    assert_not_exists "$TEST_HOME/.local/share/icons/antigravity.png"
-    assert_output_contains "Antigravity 2.0 uninstallation completed successfully"
-}
-
-# T24: Uninstall Antigravity dry run displays actions without deleting files
+# Uninstall Antigravity dry run displays actions without deleting files
 test_uninstall_antigravity_dry_run() {
-    local archive="$MOCK_ARCHIVES/Antigravity-test-uninstall-dry.tar.gz"
+    local archive="$MOCK_ARCHIVES/Antigravity.tar.gz"
     create_mock_archive "antigravity" "$archive" "2.1.0"
     
-    run_gravlift "$archive"
+    run_gravlift install "$archive"
     assert_success
     
-    run_gravlift --uninstall --dry-run
+    run_gravlift uninstall app --dry-run
     assert_success
     
     assert_file_exists "$TEST_HOME/opt/antigravity/antigravity"
@@ -753,93 +751,30 @@ test_uninstall_antigravity_dry_run() {
     assert_output_contains "[DRY-RUN] The following Antigravity items would be removed:"
 }
 
-# T25: Uninstall gravlift tool removes executable and symlink
-test_uninstall_self() {
-    run_gravlift --self-install
-    assert_success
-    assert_file_exists "$TEST_HOME/opt/gravlift/gravlift"
-    assert_link_exists "$TEST_HOME/.local/bin/gravlift"
-
-    run_gravlift --uninstall-self -y
-    assert_success
-    
-    assert_not_exists "$TEST_HOME/opt/gravlift/gravlift"
-    assert_not_exists "$TEST_HOME/.local/bin/gravlift"
-    assert_output_contains "gravlift tool uninstallation completed successfully"
-}
-
-# T26: Uninstall all with --purge removes app, tool, backups, and config
-test_uninstall_all_with_purge() {
-    local archive="$MOCK_ARCHIVES/Antigravity-test-uninstall-all.tar.gz"
-    create_mock_archive "antigravity" "$archive" "2.1.0"
-    
-    run_gravlift "$archive"
-    assert_success
-
-    # Setup mock backups, gravlift config, and Antigravity user config (must be preserved)
-    mkdir -p "$TEST_HOME/.cache/gravlift/backups"
-    touch "$TEST_HOME/.cache/gravlift/backups/test.tar.gz"
-    mkdir -p "$TEST_HOME/.config/gravlift"
-    touch "$TEST_HOME/.config/gravlift/config"
-    mkdir -p "$TEST_HOME/.config/Antigravity"
-    touch "$TEST_HOME/.config/Antigravity/settings.json"
-
-    run_gravlift --uninstall-all --purge -y
-    assert_success
-
-    assert_not_exists "$TEST_HOME/opt/antigravity"
-    assert_not_exists "$TEST_HOME/opt/gravlift/gravlift"
-    assert_not_exists "$TEST_HOME/.local/bin/antigravity"
-    assert_not_exists "$TEST_HOME/.local/bin/gravlift"
-    assert_not_exists "$TEST_HOME/.cache/gravlift/backups"
-    assert_not_exists "$TEST_HOME/.config/gravlift"
-    assert_file_exists "$TEST_HOME/.config/Antigravity/settings.json"
-    assert_output_contains "Antigravity 2.0 uninstallation completed successfully"
-    assert_output_contains "gravlift tool uninstallation completed successfully"
-}
-
-# T27: Non-interactive uninstallation requires -y/--yes
+# Non-interactive uninstallation requires -y/--yes
 test_uninstall_non_interactive_requires_yes() {
-    local archive="$MOCK_ARCHIVES/Antigravity-test-requires-yes.tar.gz"
+    local archive="$MOCK_ARCHIVES/Antigravity.tar.gz"
     create_mock_archive "antigravity" "$archive" "2.1.0"
     
-    run_gravlift "$archive"
+    run_gravlift install "$archive"
     assert_success
 
     # Running in non-interactive subshell without -y should fail safely
-    run_gravlift --uninstall
+    run_gravlift uninstall app
     assert_failure 1
     assert_output_contains "Non-interactive environment detected. Use '-y' or '--yes'"
 }
 
-# Subcommand 'help', 'help <cmd>', and 'update --help' display usage information
-test_subcommand_help() {
-    run_gravlift help
-    assert_success
-    assert_output_contains "Commands:"
-    assert_output_contains "install [archive.tar.gz]"
-
-    run_gravlift help install
-    assert_success
-    assert_output_contains "Usage: gravlift install [options] [archive.tar.gz]"
-
-    run_gravlift help uninstall
-    assert_success
-    assert_output_contains "Usage: gravlift uninstall [target] [options]"
-
-    run_gravlift update --help
-    assert_success
-    assert_output_contains "Usage: gravlift update"
-}
-
-# Subcommand 'check' runs pre-flight diagnostics
+# Subcommand 'check' runs pre-flight diagnostics (including glibc) without acquiring a lock
 test_subcommand_check() {
     run_gravlift check
     assert_success
     assert_output_contains "Running pre-flight diagnostics..."
     assert_output_contains "All required system dependencies are installed."
+    assert_output_contains "Detected system glibc version:"
     assert_output_contains "Disk space check passed"
     assert_output_contains "Diagnostics completed."
+    assert_not_exists "$TEST_HOME/.cache/gravlift"
 }
 
 # Subcommand 'self-install' installs executable gravlift script and symlink
@@ -863,7 +798,7 @@ test_subcommand_self_install() {
     fi
 }
 
-# Subcommand 'uninstall app' (including SVG icon) and 'uninstall self'
+# Subcommand 'uninstall app' (including launcher, PNG & SVG icons) and 'uninstall self'
 test_subcommand_uninstall_targets() {
     local archive="$MOCK_ARCHIVES/Antigravity.tar.gz"
     create_mock_archive "antigravity" "$archive" "2.1.0"
@@ -880,6 +815,8 @@ test_subcommand_uninstall_targets() {
     assert_success
     assert_not_exists "$TEST_HOME/opt/antigravity"
     assert_not_exists "$TEST_HOME/.local/bin/antigravity"
+    assert_not_exists "$TEST_HOME/.local/share/applications/antigravity.desktop"
+    assert_not_exists "$TEST_HOME/.local/share/icons/antigravity.png"
     assert_not_exists "$TEST_HOME/.local/share/icons/antigravity.svg"
     assert_file_exists "$TEST_HOME/opt/gravlift/gravlift"
     assert_output_contains "Antigravity 2.0 uninstallation completed successfully"
@@ -1043,8 +980,8 @@ echo -e "${BOLD}Starting gravlift test suite...${NC}"
 echo "Sandbox directory: $SANDBOX_DIR"
 echo "================================================="
 
-run_test test_help "Help options output"
-run_test test_unknown_option "Unknown CLI options fail"
+run_test test_help "Help option and subcommands display usage without banner or lock"
+run_test test_unknown_option "Unknown commands and subcommand options fail"
 run_test test_dependencies_missing "Fail-fast on missing dependency check"
 run_test test_auto_detection "XDG Download directory scanning"
 run_test test_uniqueness_check "Aborts if duplicate archives are found"
@@ -1056,24 +993,19 @@ run_test test_clean_install "Existing installs are cleaned completely"
 run_test test_gnome_launcher "GNOME launcher creation and icon installation"
 run_test test_concurrency_lock "Concurrency PID locking protects install path"
 run_test test_disk_space_check "Pre-flight disk space warning check"
-run_test test_trap_cleanup "Temporary directory signal trap cleanup"
-run_test test_version_flag "Version flag and subcommand output script version"
+run_test test_trap_cleanup "Temporary directory cleanup on extraction failure"
+run_test test_version_flag "Version flag and subcommand output version without banner or lock"
 run_test test_electron_version_fallback "Version fallback to Electron Node evaluation"
-run_test test_self_install_default "Self-installation defaults to ~/opt/gravlift with symlink"
+run_test test_subcommand_self_install "Self-installation defaults to ~/opt/gravlift with symlink"
 run_test test_self_install_cli_overrides "Self-installation with CLI directory overrides"
 run_test test_self_install_dynamic_systemd_path "Self-installation dynamically discovers bin directory via systemd-path"
 run_test test_self_install_config_file "Self-installation respects ~/.config/gravlift/config"
 run_test test_self_install_opt_out_flag "Self-installation opt-out via --no-self-install flag"
 run_test test_self_install_opt_out_config "Self-installation opt-out via AUTO_SELF_INSTALL=false in config"
-run_test test_uninstall_antigravity "Uninstall Antigravity app, symlink, launcher, and icon"
 run_test test_uninstall_antigravity_dry_run "Uninstall dry run displays actions without deleting files"
-run_test test_uninstall_self "Uninstall gravlift tool removes executable and symlink"
-run_test test_uninstall_all_with_purge "Uninstall all with --purge removes app, tool, backups, and config"
 run_test test_uninstall_non_interactive_requires_yes "Non-interactive uninstallation requires -y/--yes"
-run_test test_subcommand_help "Subcommand 'help', 'help <cmd>', and 'update --help' display usage"
-run_test test_subcommand_check "Subcommand 'check' runs pre-flight diagnostics"
-run_test test_subcommand_self_install "Subcommand 'self-install' installs executable gravlift script and symlink"
-run_test test_subcommand_uninstall_targets "Subcommand 'uninstall app' (including SVG icon) and 'uninstall self'"
+run_test test_subcommand_check "Subcommand 'check' runs pre-flight diagnostics without lock"
+run_test test_subcommand_uninstall_targets "Subcommand 'uninstall app' (including launcher & icons) and 'uninstall self'"
 run_test test_subcommand_uninstall_all_purge "Subcommand 'uninstall all --purge -y' cleans everything"
 run_test test_self_install_version_upgrade "Self-install detects and upgrades older installed versions of gravlift"
 run_test test_upgrade_across_binary_rename "Upgrades across binary rename (antigravity -> antigravity-app)"

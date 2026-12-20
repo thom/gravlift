@@ -7,7 +7,7 @@ Official **Antigravity 2.0** releases: [https://antigravity.google/download](htt
 ## Features
 
 - **Safe installs & updates:** Extracts and validates releases in a staging directory and backs up existing installations to `~/.cache/gravlift/backups/` before swapping.
-- **Desktop integration:** Generates `.desktop` application launchers and extracts icons (`app.asar` fallback supported).
+- **Desktop integration:** Generates `.desktop` application launchers and installs application icons.
 - **Downgrade protection:** Compares semantic versions before upgrading (override with `--force`).
 - **Self-managing:** Installs itself to `~/.local/bin/gravlift` and provides clean `uninstall` targets (`app`, `self`, or `all`).
 - **Zero dependencies:** Single Bash script using standard POSIX/GNU core utilities.
@@ -88,7 +88,7 @@ AUTO_SELF_INSTALL=true
 │   └── gravlift/                # Installed gravlift script
 ├── .local/
 │   ├── bin/
-│   │   ├── antigravity          # Symlink -> ~/opt/antigravity/antigravity
+│   │   ├── antigravity          # Symlink -> ~/opt/antigravity/antigravity-app
 │   │   └── gravlift             # Symlink -> ~/opt/gravlift/gravlift
 │   └── share/
 │       ├── applications/antigravity.desktop
@@ -99,7 +99,7 @@ AUTO_SELF_INSTALL=true
 ## Development
 
 ```bash
-make test    # Run the 36-test hermetic test suite
+make test    # Run the hermetic test suite
 make check   # Validate shell syntax (bash -n / shellcheck)
 make dist    # Build release tarball and SHA-256 checksum in dist/
 ```
