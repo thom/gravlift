@@ -12,7 +12,6 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 BLUE='\033[0;34m'
-MAGENTA='\033[0;35m'
 CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
@@ -34,80 +33,46 @@ CONFIG_AUTO_SELF_INSTALL=""
 # Load optional configuration file (~/.config/gravlift/config)
 load_config() {
     local config_file="${XDG_CONFIG_HOME:-$HOME/.config}/gravlift/config"
-    if [ -f "$config_file" ]; then
-        while IFS='=' read -r key value || [ -n "$key" ]; do
-            key=$(echo "$key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-            [[ -z "$key" || "$key" =~ ^# ]] && continue
-            value=$(echo "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'"'"']//' -e 's/["'"'"']$//')
+    [ -f "$config_file" ] || return 0
 
-            if [ "$value" = "~" ]; then
-                value="$HOME"
-            elif [[ "$value" == "~/"* ]]; then
-                value="$HOME/${value#\~/}"
-            fi
+    local key value
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        [[ -z "$key" || "$key" == \#* ]] && continue
 
-            case "$key" in
-                SELF_INSTALL_DIR|self_install_dir)
-                    CONFIG_SELF_INSTALL_DIR="$value"
-                    ;;
-                BIN_DIR|bin_dir)
-                    CONFIG_BIN_DIR="$value"
-                    ;;
-                INSTALL_PARENT|install_parent)
-                    INSTALL_PARENT="$value"
-                    ;;
-                AUTO_SELF_INSTALL|auto_self_install|SELF_INSTALL|self_install)
-                    CONFIG_AUTO_SELF_INSTALL="$value"
-                    ;;
-            esac
-        done < "$config_file"
-    fi
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        value="${value#[\"\']}"
+        value="${value%[\"\']}"
+
+        if [ "$value" = "~" ]; then
+            value="$HOME"
+        elif [[ "$value" == "~/"* ]]; then
+            value="$HOME/${value#\~/}"
+        fi
+
+        case "$key" in
+            SELF_INSTALL_DIR|self_install_dir) CONFIG_SELF_INSTALL_DIR="$value" ;;
+            BIN_DIR|bin_dir) CONFIG_BIN_DIR="$value" ;;
+            INSTALL_PARENT|install_parent) INSTALL_PARENT="$value" ;;
+            AUTO_SELF_INSTALL|auto_self_install|SELF_INSTALL|self_install) CONFIG_AUTO_SELF_INSTALL="$value" ;;
+        esac
+    done < "$config_file"
 }
 
 # Resolve the directory for executable symlinks
 resolve_bin_dir() {
-    if [ -n "${CLI_BIN_DIR:-}" ]; then
-        echo "$CLI_BIN_DIR"
-        return 0
+    local bin_dir="${CLI_BIN_DIR:-${CONFIG_BIN_DIR:-${GRAVLIFT_BIN_DIR:-${XDG_BIN_HOME:-}}}}"
+    if [ -z "$bin_dir" ] && command -v systemd-path &>/dev/null; then
+        bin_dir=$(systemd-path user-binaries 2>/dev/null) || bin_dir=""
     fi
-    if [ -n "${CONFIG_BIN_DIR:-}" ]; then
-        echo "$CONFIG_BIN_DIR"
-        return 0
-    fi
-    if [ -n "${GRAVLIFT_BIN_DIR:-}" ]; then
-        echo "$GRAVLIFT_BIN_DIR"
-        return 0
-    fi
-    if [ -n "${XDG_BIN_HOME:-}" ]; then
-        echo "$XDG_BIN_HOME"
-        return 0
-    fi
-    if command -v systemd-path &>/dev/null; then
-        local sys_bin
-        sys_bin=$(systemd-path user-binaries 2>/dev/null) || sys_bin=""
-        if [ -n "$sys_bin" ]; then
-            echo "$sys_bin"
-            return 0
-        fi
-    fi
-    echo "$HOME/.local/bin"
+    echo "${bin_dir:-$HOME/.local/bin}"
 }
 
 # Resolve the installation directory for gravlift itself
 resolve_self_install_dir() {
-    if [ -n "${CLI_SELF_INSTALL_DIR:-}" ]; then
-        echo "$CLI_SELF_INSTALL_DIR"
-        return 0
-    fi
-    if [ -n "${CONFIG_SELF_INSTALL_DIR:-}" ]; then
-        echo "$CONFIG_SELF_INSTALL_DIR"
-        return 0
-    fi
-    if [ -n "${GRAVLIFT_INSTALL_DIR:-}" ]; then
-        echo "$GRAVLIFT_INSTALL_DIR"
-        return 0
-    fi
-    echo "$INSTALL_PARENT/gravlift"
+    echo "${CLI_SELF_INSTALL_DIR:-${CONFIG_SELF_INSTALL_DIR:-${GRAVLIFT_INSTALL_DIR:-$INSTALL_PARENT/gravlift}}}"
 }
 
 # --- Global State for Cleanup & Locking ---
@@ -121,23 +86,17 @@ register_temp_dir() {
 
 cleanup() {
     release_lock
-    
-    local dir_exists=0
+
+    local logged=0 dir
     for dir in "${TEMP_DIRS[@]:-}"; do
         if [ -d "$dir" ]; then
-            dir_exists=1
-            break
+            if [ "$logged" -eq 0 ]; then
+                log_info "Cleaning up temporary directories..."
+                logged=1
+            fi
+            rm -rf "$dir"
         fi
     done
-
-    if [ "$dir_exists" -eq 1 ]; then
-        log_info "Cleaning up temporary directories..."
-        for dir in "${TEMP_DIRS[@]:-}"; do
-            if [ -d "$dir" ]; then
-                rm -rf "$dir"
-            fi
-        done
-    fi
 }
 
 acquire_lock() {
@@ -221,109 +180,129 @@ print_banner() {
 
 # Print usage
 print_usage() {
-    echo "Usage: $(basename "$0") <command> [options] [arguments]"
-    echo
-    echo "gravlift is a smart installer and update manager for Antigravity 2.0 on Linux."
-    echo "Official downloads: https://antigravity.google/download"
-    echo
-    echo "Commands:"
-    echo "  install [archive.tar.gz]   Install Antigravity 2.0 from an archive (or auto-scan)"
-    echo "  update                     Scan download directories and install available updates"
-    echo "  self-install               Install gravlift to ~/opt/gravlift and link to user bin"
-    echo "  uninstall [target]         Uninstall Antigravity (app), gravlift (self), or both (all)"
-    echo "  check                      Run pre-flight diagnostic checks (glibc, disk space, PATH)"
-    echo "  version                    Display gravlift script version"
-    echo "  help [command]             Show help documentation for gravlift or a command"
-    echo
-    echo "Global Options:"
-    echo "  -h, --help                 Show this help message"
-    echo "  -v, --version              Show script version"
-    echo "  --dry-run                  Simulate actions without modifying files"
-    echo "  --bin-dir <dir>            Override user bin directory (default: ~/.local/bin)"
-    echo "  --self-install-dir <dir>   Override self-install directory (default: ~/opt/gravlift)"
-    echo
-    echo "Legacy Compatibility:"
-    echo "  Direct invocations and legacy flags (e.g. '$(basename "$0") archive.tar.gz',"
-    echo "  '--self-install', '--uninstall', '--dry-run') are fully supported."
-    echo
-    echo "Run '$(basename "$0") help <command>' for detailed options on a specific command."
+    local prog
+    prog=$(basename "$0")
+    cat <<EOF
+Usage: $prog <command> [options] [arguments]
+
+gravlift is a smart installer and update manager for Antigravity 2.0 on Linux.
+Official downloads: https://antigravity.google/download
+
+Commands:
+  install [archive.tar.gz]   Install Antigravity 2.0 from an archive (or auto-scan)
+  update                     Scan download directories and install available updates
+  self-install               Install gravlift to ~/opt/gravlift and link to user bin
+  uninstall [target]         Uninstall Antigravity (app), gravlift (self), or both (all)
+  check                      Run pre-flight diagnostic checks (glibc, disk space, PATH)
+  version                    Display gravlift script version
+  help [command]             Show help documentation for gravlift or a command
+
+Global Options:
+  -h, --help                 Show this help message
+  -v, --version              Show script version
+  --dry-run                  Simulate actions without modifying files
+  --bin-dir <dir>            Override user bin directory (default: ~/.local/bin)
+  --self-install-dir <dir>   Override self-install directory (default: ~/opt/gravlift)
+
+Legacy Compatibility:
+  Direct invocations and legacy flags (e.g. '$prog archive.tar.gz',
+  '--self-install', '--uninstall', '--dry-run') are fully supported.
+
+Run '$prog help <command>' for detailed options on a specific command.
+EOF
 }
 
 # Print command-specific help
 print_command_help() {
     local cmd="${1:-}"
+    local prog
+    prog=$(basename "$0")
     case "$cmd" in
         install)
-            echo "Usage: $(basename "$0") install [options] [archive.tar.gz]"
-            echo
-            echo "Install Antigravity 2.0 from a .tar.gz archive. If no archive is specified,"
-            echo "scans the current directory and your configured Downloads directory."
-            echo
-            echo "Options:"
-            echo "  --dry-run                 Simulate installation without modifying files"
-            echo "  --skip-backup             Skip creating a backup of existing installations"
-            echo "  --force                   Force installation even if archive version is not newer"
-            echo "  --no-self-install         Do not install/update gravlift itself during installation"
-            echo "  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)"
+            cat <<EOF
+Usage: $prog install [options] [archive.tar.gz]
+
+Install Antigravity 2.0 from a .tar.gz archive. If no archive is specified,
+scans the current directory and your configured Downloads directory.
+
+Options:
+  --dry-run                 Simulate installation without modifying files
+  --skip-backup             Skip creating a backup of existing installations
+  --force                   Force installation even if archive version is not newer
+  --no-self-install         Do not install/update gravlift itself during installation
+  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)
+EOF
             ;;
         update)
-            echo "Usage: $(basename "$0") update [options]"
-            echo
-            echo "Scan the current directory and your configured Downloads directory for newer"
-            echo "Antigravity 2.0 releases and install them automatically."
-            echo
-            echo "Options:"
-            echo "  --dry-run                 Simulate update without modifying files"
-            echo "  --skip-backup             Skip creating a backup of existing installations"
-            echo "  --force                   Force installation even if archive version is not newer"
-            echo "  --no-self-install         Do not install/update gravlift itself during installation"
-            echo "  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)"
+            cat <<EOF
+Usage: $prog update [options]
+
+Scan the current directory and your configured Downloads directory for newer
+Antigravity 2.0 releases and install them automatically.
+
+Options:
+  --dry-run                 Simulate update without modifying files
+  --skip-backup             Skip creating a backup of existing installations
+  --force                   Force installation even if archive version is not newer
+  --no-self-install         Do not install/update gravlift itself during installation
+  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)
+EOF
             ;;
         self-install)
-            echo "Usage: $(basename "$0") self-install [options]"
-            echo
-            echo "Install the gravlift script to ~/opt/gravlift and symlink to user bin directory."
-            echo
-            echo "Options:"
-            echo "  --dry-run                 Simulate self-installation without modifying files"
-            echo "  --self-install-dir <dir>  Override self-install directory (default: ~/opt/gravlift)"
-            echo "  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)"
+            cat <<EOF
+Usage: $prog self-install [options]
+
+Install the gravlift script to ~/opt/gravlift and symlink to user bin directory.
+
+Options:
+  --dry-run                 Simulate self-installation without modifying files
+  --self-install-dir <dir>  Override self-install directory (default: ~/opt/gravlift)
+  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)
+EOF
             ;;
         uninstall)
-            echo "Usage: $(basename "$0") uninstall [target] [options]"
-            echo
-            echo "Uninstall Antigravity 2.0, the gravlift tool, or everything."
-            echo
-            echo "Targets:"
-            echo "  app                       Uninstall Antigravity 2.0 application (default)"
-            echo "  self                      Uninstall the gravlift tool itself"
-            echo "  all                       Uninstall Antigravity 2.0, gravlift, and related files"
-            echo
-            echo "Options:"
-            echo "  --dry-run                 Simulate uninstallation without removing files"
-            echo "  --purge                   Purge backups and config files during uninstallation"
-            echo "  -y, --yes                 Bypass confirmation prompts (for non-interactive use)"
-            echo "  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)"
-            echo "  --self-install-dir <dir>  Override self-install directory (default: ~/opt/gravlift)"
+            cat <<EOF
+Usage: $prog uninstall [target] [options]
+
+Uninstall Antigravity 2.0, the gravlift tool, or everything.
+
+Targets:
+  app                       Uninstall Antigravity 2.0 application (default)
+  self                      Uninstall the gravlift tool itself
+  all                       Uninstall Antigravity 2.0, gravlift, and related files
+
+Options:
+  --dry-run                 Simulate uninstallation without removing files
+  --purge                   Purge backups and config files during uninstallation
+  -y, --yes                 Bypass confirmation prompts (for non-interactive use)
+  --bin-dir <dir>           Override user bin directory (default: ~/.local/bin)
+  --self-install-dir <dir>  Override self-install directory (default: ~/opt/gravlift)
+EOF
             ;;
         check)
-            echo "Usage: $(basename "$0") check [options]"
-            echo
-            echo "Perform pre-flight diagnostics including glibc compatibility, required tools,"
-            echo "target partition disk space, and PATH environment configuration."
-            echo
-            echo "Options:"
-            echo "  --bin-dir <dir>           Override user bin directory to check (default: ~/.local/bin)"
+            cat <<EOF
+Usage: $prog check [options]
+
+Perform pre-flight diagnostics including glibc compatibility, required tools,
+target partition disk space, and PATH environment configuration.
+
+Options:
+  --bin-dir <dir>           Override user bin directory to check (default: ~/.local/bin)
+EOF
             ;;
         version)
-            echo "Usage: $(basename "$0") version"
-            echo
-            echo "Display the gravlift script version."
+            cat <<EOF
+Usage: $prog version
+
+Display the gravlift script version.
+EOF
             ;;
         help)
-            echo "Usage: $(basename "$0") help [command]"
-            echo
-            echo "Show general help or detailed help for a specific command."
+            cat <<EOF
+Usage: $prog help [command]
+
+Show general help or detailed help for a specific command.
+EOF
             ;;
         *)
             print_usage
@@ -414,47 +393,34 @@ _find_pruned_icon() {
         -o -type f \( -name "$pat1" -o -name "$pat2" \) -print -quit
 }
 
-# Search for a suitable icon file in the app directory
+# Search for a suitable icon file in the app directory (pruning dependency folders)
 find_app_icon() {
     local dir="$1"
     local app_name="$2"
     local alt_name="$3"
-    local icon_path=""
+    local icon_path="" pat
 
-    # 1. Search for PNG/SVG files with the app name (excluding node_modules/extensions)
-    icon_path=$(_find_pruned_icon "$dir" "*${app_name}*.png" "*${app_name}*.svg")
-    
-    # 2. Search for PNG/SVG files with the alt name (e.g. code) (excluding node_modules/extensions)
-    if [ -z "$icon_path" ] && [ -n "$alt_name" ]; then
-        icon_path=$(_find_pruned_icon "$dir" "*${alt_name}*.png" "*${alt_name}*.svg")
-    fi
+    local patterns=("*${app_name}*")
+    [ -n "$alt_name" ] && patterns+=("*${alt_name}*")
+    patterns+=("*icon*" "*logo*")
 
-    # 3. Search for generic icon/logo names (excluding node_modules/extensions)
-    if [ -z "$icon_path" ]; then
-        icon_path=$(_find_pruned_icon "$dir" "*icon*.png" "*icon*.svg")
-    fi
-    if [ -z "$icon_path" ]; then
-        icon_path=$(_find_pruned_icon "$dir" "*logo*.png" "*logo*.svg")
-    fi
+    for pat in "${patterns[@]}"; do
+        icon_path=$(_find_pruned_icon "$dir" "${pat}.png" "${pat}.svg")
+        [ -n "$icon_path" ] && { echo "$icon_path"; return 0; }
+    done
 
-    # 4. Search for any PNG/SVG files inside resources folder (excluding node_modules/extensions)
-    if [ -z "$icon_path" ] && [ -d "$dir/resources" ]; then
+    if [ -d "$dir/resources" ]; then
         icon_path=$(_find_pruned_icon "$dir/resources" "*.png" "*.svg")
+        [ -n "$icon_path" ] && { echo "$icon_path"; return 0; }
     fi
 
-    # 5. Search for any PNG/SVG files in the entire target directory (excluding node_modules/extensions)
-    if [ -z "$icon_path" ]; then
-        icon_path=$(_find_pruned_icon "$dir" "*.png" "*.svg")
-    fi
-
-    echo "$icon_path"
+    _find_pruned_icon "$dir" "*.png" "*.svg"
 }
 
 # Create desktop file
 create_desktop_launcher() {
-    local app_dir="$1"
-    local exec_path="$2"
-    local icon_path="$3"
+    local exec_path="$1"
+    local icon_path="$2"
     local icon_name="antigravity"
 
     mkdir -p "$DESKTOP_DIR"
@@ -462,19 +428,13 @@ create_desktop_launcher() {
 
     if [ -n "$icon_path" ] && [ -f "$icon_path" ]; then
         mkdir -p "$local_icon_dir"
-        local filename
+        local filename ext
         filename=$(basename "$icon_path")
-        local ext=""
-        if [[ "$filename" == *.* ]]; then
-            ext="${filename##*.}"
+        ext="${filename##*.}"
+        if [ "$ext" = "$filename" ] || [ -z "$ext" ]; then
+            ext="png"
         fi
-        
-        local dest_icon
-        if [ -n "$ext" ]; then
-            dest_icon="$local_icon_dir/$icon_name.$ext"
-        else
-            dest_icon="$local_icon_dir/$icon_name.png"
-        fi
+        local dest_icon="$local_icon_dir/$icon_name.$ext"
         cp "$icon_path" "$dest_icon"
         log_success "Installed application icon: $dest_icon"
     else
@@ -547,13 +507,9 @@ get_app_version() {
                 try {
                     console.log(require(process.argv[1]).version);
                 } catch(e) {
-                    try {
-                        console.log(require(process.argv[2]).version);
-                    } catch(err) {
-                        console.log('0.0.0');
-                    }
+                    console.log('0.0.0');
                 }
-            " "$app_dir/resources/app.asar/package.json" "$app_dir/resources/app/package.json" 2>/dev/null) || ver="0.0.0"
+            " "$app_dir/resources/app.asar/package.json" 2>/dev/null) || ver="0.0.0"
             echo "${ver:-0.0.0}"
         else
             echo "0.0.0"
@@ -599,13 +555,7 @@ install_archive() {
     temp_extract_dir=$(mktemp -d)
     register_temp_dir "$temp_extract_dir"
     
-    # Disable error exit momentarily to clean up properly if extraction fails
-    set +e
-    tar -xzf "$tarball" -C "$temp_extract_dir"
-    local extract_exit=$?
-    set -e
-    
-    if [ $extract_exit -ne 0 ]; then
+    if ! tar -xzf "$tarball" -C "$temp_extract_dir"; then
         log_error "Failed to extract tarball archive."
         rm -rf "$temp_extract_dir"
         return 1
@@ -714,7 +664,7 @@ install_archive() {
     else
         log_warning "Could not find a suitable icon file. Using system default icon."
     fi
-    create_desktop_launcher "$target_dir" "$bin_link" "$icon_path"
+    create_desktop_launcher "$bin_link" "$icon_path"
 
     log_success "$app_label installed/updated successfully!"
     echo "-------------------------------------------------"
@@ -741,7 +691,6 @@ check_path() {
 
 # Install this script itself to $SELF_INSTALL_DIR/gravlift and link to $BIN_DIR/gravlift
 self_install() {
-    local force="${1:-false}"
     local target_script="$SELF_INSTALL_DIR/gravlift"
     local symlink_path="$BIN_DIR/gravlift"
 
@@ -761,7 +710,7 @@ self_install() {
 
     if [ "$current_script_abs" != "$target_script_abs" ]; then
         if [ -f "$target_script" ]; then
-            if version_le "$GRAVLIFT_VERSION" "$installed_version" && [ "$force" != "true" ]; then
+            if version_le "$GRAVLIFT_VERSION" "$installed_version"; then
                 log_info "Installed gravlift is already up to date (v${installed_version})."
             else
                 log_info "Upgrading installed gravlift (v${installed_version} -> v${GRAVLIFT_VERSION})..."
@@ -865,25 +814,13 @@ uninstall_antigravity() {
     local icon_svg="$HOME/.local/share/icons/antigravity.svg"
 
     # Strict safety validations before any checks or operations
-    if ! verify_safe_path "$app_dir" "/antigravity" "Application Directory"; then
-        return 1
-    fi
-    if ! verify_safe_path "$bin_link" "/antigravity" "Binary Symlink"; then
-        return 1
-    fi
-    if ! verify_safe_path "$desktop_file" "antigravity.desktop" "Desktop Launcher"; then
-        return 1
-    fi
-    if ! verify_safe_path "$icon_png" "antigravity.png" "Application Icon"; then
-        return 1
-    fi
-    if ! verify_safe_path "$icon_svg" "antigravity.svg" "Application Icon"; then
-        return 1
-    fi
+    verify_safe_path "$app_dir" "/antigravity" "Application Directory" || return 1
+    verify_safe_path "$bin_link" "/antigravity" "Binary Symlink" || return 1
+    verify_safe_path "$desktop_file" "antigravity.desktop" "Desktop Launcher" || return 1
+    verify_safe_path "$icon_png" "antigravity.png" "Application Icon" || return 1
+    verify_safe_path "$icon_svg" "antigravity.svg" "Application Icon" || return 1
     if [ "$purge" = "true" ]; then
-        if ! verify_safe_path "$BACKUP_DIR" "backups" "Backup Directory"; then
-            return 1
-        fi
+        verify_safe_path "$BACKUP_DIR" "backups" "Backup Directory" || return 1
     fi
 
     log_info "Checking Antigravity 2.0 installation..."
@@ -965,19 +902,11 @@ uninstall_self() {
     local config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/gravlift"
 
     # Strict safety validations before any checks or operations
-    if ! verify_safe_path "$script_target" "/gravlift" "Script Executable"; then
-        return 1
-    fi
-    if ! verify_safe_path "$bin_link" "/gravlift" "Binary Symlink"; then
-        return 1
-    fi
-    if ! verify_safe_path "$SELF_INSTALL_DIR" "gravlift" "Self Install Directory"; then
-        return 1
-    fi
+    verify_safe_path "$script_target" "/gravlift" "Script Executable" || return 1
+    verify_safe_path "$bin_link" "/gravlift" "Binary Symlink" || return 1
+    verify_safe_path "$SELF_INSTALL_DIR" "gravlift" "Self Install Directory" || return 1
     if [ "$purge" = "true" ]; then
-        if ! verify_safe_path "$config_dir" "gravlift" "Config Directory"; then
-            return 1
-        fi
+        verify_safe_path "$config_dir" "gravlift" "Config Directory" || return 1
     fi
 
     log_info "Checking gravlift installation..."
@@ -1091,6 +1020,22 @@ check_disk_space() {
 
 # --- Subcommand Handlers ---
 
+# Validate that an option has a non-empty directory argument
+require_dir_arg() {
+    local opt="$1"
+    local val="${2:-}"
+    local help_cmd="${3:-}"
+    if [ -z "$val" ]; then
+        log_error "Option $opt requires a directory path argument."
+        if [ -n "$help_cmd" ]; then
+            print_command_help "$help_cmd"
+        else
+            print_usage
+        fi
+        exit 1
+    fi
+}
+
 cmd_version() {
     echo "gravlift v${GRAVLIFT_VERSION}"
 }
@@ -1111,11 +1056,7 @@ cmd_check() {
                 return 0
                 ;;
             --bin-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_command_help "check"
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}" "check"
                 CLI_BIN_DIR="$2"
                 shift 2
                 ;;
@@ -1173,20 +1114,12 @@ cmd_self_install() {
                 shift
                 ;;
             --self-install-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_command_help "self-install"
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}" "self-install"
                 CLI_SELF_INSTALL_DIR="$2"
                 shift 2
                 ;;
             --bin-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_command_help "self-install"
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}" "self-install"
                 CLI_BIN_DIR="$2"
                 shift 2
                 ;;
@@ -1254,20 +1187,12 @@ cmd_uninstall() {
                 shift
                 ;;
             --self-install-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_command_help "uninstall"
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}" "uninstall"
                 CLI_SELF_INSTALL_DIR="$2"
                 shift 2
                 ;;
             --bin-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_command_help "uninstall"
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}" "uninstall"
                 CLI_BIN_DIR="$2"
                 shift 2
                 ;;
@@ -1350,20 +1275,12 @@ cmd_install() {
                 shift
                 ;;
             --bin-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_command_help "$cmd_name"
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}" "$cmd_name"
                 CLI_BIN_DIR="$2"
                 shift 2
                 ;;
             --self-install-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_command_help "$cmd_name"
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}" "$cmd_name"
                 CLI_SELF_INSTALL_DIR="$2"
                 shift 2
                 ;;
@@ -1399,32 +1316,12 @@ cmd_install() {
         for dir in "${scan_dirs[@]}"; do
             while IFS= read -r -d '' file; do
                 if [ "$(detect_app_type "$file")" = "antigravity" ]; then
-                    archives+=("$file")
+                    archives+=("$(realpath "$file")")
                 else
                     log_warning "Skipped '$(basename "$file")': not recognized as an Antigravity 2.0 archive."
                 fi
             done < <(find "$dir" -maxdepth 1 -type f -iname "*antigravity*.tar.gz" -print0 2>/dev/null)
         done
-
-        # Remove duplicates
-        if [ ${#archives[@]} -gt 0 ]; then
-            local unique_archives=()
-            for arc in "${archives[@]}"; do
-                local abs_arc
-                abs_arc=$(realpath "$arc")
-                local found=0
-                for u_arc in "${unique_archives[@]:-}"; do
-                    if [ "$u_arc" = "$abs_arc" ]; then
-                        found=1
-                        break
-                    fi
-                done
-                if [ $found -eq 0 ]; then
-                    unique_archives+=("$abs_arc")
-                fi
-            done
-            archives=("${unique_archives[@]}")
-        fi
 
         if [ ${#archives[@]} -eq 0 ]; then
             log_error "No Antigravity 2.0 archives (*[Aa]ntigravity*.tar.gz) found to install."
@@ -1465,14 +1362,12 @@ cmd_install() {
         check_disk_space
     fi
 
-    local success_count=0
-    for archive in "${archives[@]}"; do
-        if install_archive "$archive" "$dry_run" "$skip_backup" "$force"; then
-            success_count=$((success_count + 1))
-        fi
-    done
+    local installed=0
+    if install_archive "${archives[0]}" "$dry_run" "$skip_backup" "$force"; then
+        installed=1
+    fi
 
-    if [ "$dry_run" = "false" ] && [ $success_count -gt 0 ]; then
+    if [ "$dry_run" = "false" ] && [ "$installed" -eq 1 ]; then
         if [ "$auto_self_install" = "true" ]; then
             log_info "Installing the 'gravlift' management tool into your PATH..."
             log_info "(Use 'gravlift' anytime to check for updates or manage Antigravity)"
@@ -1484,10 +1379,10 @@ cmd_install() {
 
     check_path
 
-    if [ $success_count -eq ${#archives[@]} ]; then
+    if [ "$installed" -eq 1 ]; then
         log_success "All operations completed successfully."
     else
-        log_warning "Some installations failed ($success_count/${#archives[@]} succeeded)."
+        log_warning "Installation failed."
         exit 1
     fi
 }
@@ -1631,20 +1526,12 @@ main() {
                 shift
                 ;;
             --self-install-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_usage
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}"
                 CLI_SELF_INSTALL_DIR="$2"
                 shift 2
                 ;;
             --bin-dir)
-                if [ -z "${2:-}" ]; then
-                    log_error "Option $1 requires a directory path argument."
-                    print_usage
-                    exit 1
-                fi
+                require_dir_arg "$1" "${2:-}"
                 CLI_BIN_DIR="$2"
                 shift 2
                 ;;

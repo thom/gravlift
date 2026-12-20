@@ -15,7 +15,7 @@ lint: ## Check bash syntax (and run shellcheck if available)
 	@bash -n gravlift tests/run_tests.sh
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		echo "Running shellcheck..."; \
-		shellcheck -e SC1091,SC2034 gravlift tests/run_tests.sh; \
+		shellcheck -e SC1091 gravlift tests/run_tests.sh; \
 	else \
 		echo "shellcheck not found, syntax check passed (bash -n)."; \
 	fi
