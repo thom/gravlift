@@ -22,7 +22,7 @@ BIN_DIR=""
 SELF_INSTALL_DIR=""
 DESKTOP_DIR="$HOME/.local/share/applications"
 BACKUP_DIR="$HOME/.cache/gravlift/backups"
-GRAVLIFT_VERSION="3.0.0"
+GRAVLIFT_VERSION="3.0.1"
 
 CLI_BIN_DIR=""
 CLI_SELF_INSTALL_DIR=""
@@ -651,7 +651,19 @@ install_archive() {
 
     # --- 6. Icons and Desktop Launcher ---
     local icon_path=""
+    local temp_icon_dir=""
     icon_path=$(find_app_icon "$target_dir" "$bin_name" "code")
+
+    if [ -z "$icon_path" ] && [ -f "$target_dir/resources/app.asar" ]; then
+        temp_icon_dir=$(mktemp -d)
+        register_temp_dir "$temp_icon_dir"
+        ELECTRON_RUN_AS_NODE=true "$target_dir/$exec_name" -e \
+            "const fs=require('fs'); fs.writeFileSync(process.argv[2], fs.readFileSync(process.argv[1]));" \
+            "$target_dir/resources/app.asar/icon.png" "$temp_icon_dir/icon.png" &>/dev/null || true
+        if [ -s "$temp_icon_dir/icon.png" ]; then
+            icon_path="$temp_icon_dir/icon.png"
+        fi
+    fi
 
     if [ -n "$icon_path" ]; then
         log_info "Found application icon at: $icon_path"
@@ -659,6 +671,9 @@ install_archive() {
         log_warning "Could not find a suitable icon file. Using system default icon."
     fi
     create_desktop_launcher "$bin_link" "$icon_path"
+    if [ -n "$temp_icon_dir" ]; then
+        rm -rf "$temp_icon_dir"
+    fi
 
     log_success "$app_label installed/updated successfully!"
     echo "-------------------------------------------------"

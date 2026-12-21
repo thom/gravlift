@@ -156,7 +156,7 @@ create_mock_archive() {
     local type="$1"       # executable name (e.g. "antigravity", "antigravity-app", or "other-app")
     local dest_path="$2"  # output archive path
     local version="$3"    # version inside package.json
-    local layout="${4:-standard}" # "standard", "nested", or "no-json"
+    local layout="${4:-standard}" # "standard", "nested", "no-json", or "asar-only"
 
     local temp_build_dir
     temp_build_dir=$(mktemp -d "$MOCK_TMP/build_tarball.XXXXXX")
@@ -184,19 +184,24 @@ EOF
     fi
 
     # Write the mock executable that supports headless Node execution (-e)
-    # for reading package.json inside app.asar.
+    # for reading package.json and extracting icon.png from app.asar.
     cat > "$run_dir/$exe_name" <<EOF
 #!/usr/bin/env bash
-if [ "\${1:-}" = "-e" ] && [[ "\$*" == *"package.json"* ]]; then
-    echo "$version"
-    exit 0
+if [ "\${1:-}" = "-e" ]; then
+    if [[ "\$*" == *"package.json"* ]]; then
+        echo "$version"
+        exit 0
+    elif [[ "\$*" == *"icon.png"* ]] && [ -n "\${4:-}" ]; then
+        echo "mock asar icon" > "\$4"
+        exit 0
+    fi
 fi
 echo "Mock Antigravity App executed"
 EOF
     chmod +x "$run_dir/$exe_name"
 
-    # Write package.json if not "no-json"
-    if [ "$layout" != "no-json" ]; then
+    # Write package.json unless "no-json" or "asar-only"
+    if [ "$layout" != "no-json" ] && [ "$layout" != "asar-only" ]; then
         # Create package.json or app.asar to simulate version information
         mkdir -p "$app_dir/resources/app"
         cat > "$app_dir/resources/app/package.json" <<EOF
@@ -207,12 +212,13 @@ EOF
 EOF
     fi
 
-    # If it's Antigravity, also create a mock app.asar and icon
+    # If it's Antigravity, also create a mock app.asar (and loose icon unless "asar-only")
     if [[ "$type" == antigravity* ]]; then
         mkdir -p "$app_dir/resources"
         echo "mock app.asar content" > "$app_dir/resources/app.asar"
-        # We can also put a mock icon in the resources directory
-        echo "mock icon" > "$app_dir/resources/icon.png"
+        if [ "$layout" != "asar-only" ]; then
+            echo "mock icon" > "$app_dir/resources/icon.png"
+        fi
     fi
 
     # Pack the archive
@@ -974,6 +980,28 @@ test_self_install_same_dir() {
     fi
 }
 
+# Extracts icon.png from app.asar when no loose icon exists on disk
+test_asar_icon_extraction() {
+    local archive="$MOCK_ARCHIVES/Antigravity-asar.tar.gz"
+    create_mock_archive "antigravity-app" "$archive" "2.42.0" "asar-only"
+
+    run_gravlift install "$archive"
+    assert_success
+
+    local icon_file="$TEST_HOME/.local/share/icons/antigravity.png"
+    local desktop_file="$TEST_HOME/.local/share/applications/antigravity.desktop"
+    assert_file_exists "$icon_file"
+    if [ "$(cat "$icon_file")" != "mock asar icon" ]; then
+        echo -e "  ${RED}FAIL:${NC} Expected extracted icon content 'mock asar icon', got '$(cat "$icon_file")'"
+        return 1
+    fi
+    assert_file_exists "$desktop_file"
+    if ! grep -q '^Icon=antigravity$' "$desktop_file"; then
+        echo -e "  ${RED}FAIL:${NC} Expected Icon=antigravity in $desktop_file"
+        return 1
+    fi
+}
+
 # --- Main Test Execution ---
 
 echo -e "${BOLD}Starting gravlift test suite...${NC}"
@@ -1012,6 +1040,7 @@ run_test test_upgrade_across_binary_rename "Upgrades across binary rename (antig
 run_test test_large_archive_no_sigpipe "Large archive listing (>64 KB) avoids SIGPIPE in detect_app_type"
 run_test test_reject_non_antigravity_archive "Rejects non-Antigravity archive without resources payload"
 run_test test_self_install_same_dir "Self-install preserves executable when SELF_INSTALL_DIR == BIN_DIR"
+run_test test_asar_icon_extraction "Extracts icon.png from app.asar when no loose icon exists on disk"
 
 echo "================================================="
 echo -e "${BOLD}Test Suite Summary:${NC}"
