@@ -22,7 +22,7 @@ BIN_DIR=""
 SELF_INSTALL_DIR=""
 DESKTOP_DIR="$HOME/.local/share/applications"
 BACKUP_DIR="$HOME/.cache/gravlift/backups"
-GRAVLIFT_VERSION="3.0.1"
+GRAVLIFT_VERSION="3.0.2"
 
 CLI_BIN_DIR=""
 CLI_SELF_INSTALL_DIR=""
@@ -415,6 +415,7 @@ find_app_icon() {
 create_desktop_launcher() {
     local exec_path="$1"
     local icon_path="$2"
+    local wm_class="${3:-antigravity}"
     local icon_name="antigravity"
 
     mkdir -p "$DESKTOP_DIR"
@@ -442,13 +443,13 @@ create_desktop_launcher() {
 [Desktop Entry]
 Name=Antigravity 2.0
 Comment=Google Antigravity Agent Orchestrator
-Exec="$exec_path" %U
+Exec=env CHROME_DESKTOP=antigravity.desktop "$exec_path" %U
 Terminal=false
 Type=Application
 Icon=$icon_name
 Categories=Development;
 StartupNotify=true
-StartupWMClass=Antigravity
+StartupWMClass=$wm_class
 EOF
     log_success "Created desktop launcher: $desktop_file"
     
@@ -670,7 +671,7 @@ install_archive() {
     else
         log_warning "Could not find a suitable icon file. Using system default icon."
     fi
-    create_desktop_launcher "$bin_link" "$icon_path"
+    create_desktop_launcher "$bin_link" "$icon_path" "$exec_name"
     if [ -n "$temp_icon_dir" ]; then
         rm -rf "$temp_icon_dir"
     fi
@@ -835,7 +836,7 @@ uninstall_antigravity() {
     log_info "Checking Antigravity 2.0 installation..."
 
     local found_any=false
-    if [ -d "$app_dir" ] || [ -L "$bin_link" ] || [ -f "$bin_link" ] || [ -f "$desktop_file" ] || [ -f "$icon_png" ] || [ -f "$icon_svg" ]; then
+    if [ -d "$app_dir" ] || [ -L "$bin_link" ] || [ -f "$bin_link" ] || [ -f "$desktop_file" ] || [ -f "$icon_png" ] || [ -f "$icon_svg" ] || { [ "$purge" = "true" ] && [ -d "$BACKUP_DIR" ]; }; then
         found_any=true
     fi
 
@@ -922,7 +923,7 @@ uninstall_self() {
     log_info "Checking gravlift installation..."
 
     local found_any=false
-    if [ -f "$script_target" ] || [ -L "$bin_link" ] || [ -f "$bin_link" ]; then
+    if [ -f "$script_target" ] || [ -L "$bin_link" ] || [ -f "$bin_link" ] || { [ "$purge" = "true" ] && [ -d "$config_dir" ]; }; then
         found_any=true
     fi
 

@@ -4,7 +4,7 @@ PKG_NAME := gravlift-v$(VERSION)
 ARCHIVE_NAME := $(PKG_NAME).tar.gz
 
 .DEFAULT_GOAL := help
-.PHONY: test check lint install dist clean help
+.PHONY: test check lint install uninstall dist clean help
 
 test: ## Run the full automated test suite
 	@bash ./tests/run_tests.sh
@@ -22,6 +22,9 @@ lint: ## Check bash syntax (and run shellcheck if available)
 
 install: ## Install or upgrade gravlift locally (to ~/opt and ~/.local/bin)
 	@./gravlift self-install
+
+uninstall: ## Uninstall gravlift locally (from ~/opt and ~/.local/bin)
+	@./gravlift uninstall self
 
 dist: clean ## Build release tarball and SHA256 checksum in dist/
 	@echo "Building distribution package $(ARCHIVE_NAME)..."

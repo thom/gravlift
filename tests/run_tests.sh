@@ -1000,6 +1000,33 @@ test_asar_icon_extraction() {
         echo -e "  ${RED}FAIL:${NC} Expected Icon=antigravity in $desktop_file"
         return 1
     fi
+    if ! grep -q '^Exec=env CHROME_DESKTOP=antigravity\.desktop ' "$desktop_file"; then
+        echo -e "  ${RED}FAIL:${NC} Expected CHROME_DESKTOP in Exec line of $desktop_file"
+        return 1
+    fi
+    if ! grep -q '^StartupWMClass=antigravity-app$' "$desktop_file"; then
+        echo -e "  ${RED}FAIL:${NC} Expected StartupWMClass=antigravity-app in $desktop_file"
+        return 1
+    fi
+}
+
+# Purge removes leftover backups/config even after binaries are already uninstalled
+test_uninstall_purge_leftovers() {
+    mkdir -p "$TEST_HOME/.cache/gravlift/backups" "$TEST_HOME/.config/Antigravity" "$TEST_HOME/.config/gravlift"
+    touch "$TEST_HOME/.cache/gravlift/backups/old.tar.gz" \
+        "$TEST_HOME/.config/Antigravity/settings.json" \
+        "$TEST_HOME/.config/gravlift/config"
+
+    run_gravlift uninstall app --purge -y
+    assert_success
+    assert_not_exists "$TEST_HOME/.cache/gravlift/backups"
+    assert_file_exists "$TEST_HOME/.config/Antigravity/settings.json"
+    assert_file_exists "$TEST_HOME/.config/gravlift/config"
+
+    run_gravlift uninstall self --purge -y
+    assert_success
+    assert_not_exists "$TEST_HOME/.config/gravlift"
+    assert_file_exists "$TEST_HOME/.config/Antigravity/settings.json"
 }
 
 # --- Main Test Execution ---
@@ -1041,6 +1068,7 @@ run_test test_large_archive_no_sigpipe "Large archive listing (>64 KB) avoids SI
 run_test test_reject_non_antigravity_archive "Rejects non-Antigravity archive without resources payload"
 run_test test_self_install_same_dir "Self-install preserves executable when SELF_INSTALL_DIR == BIN_DIR"
 run_test test_asar_icon_extraction "Extracts icon.png from app.asar when no loose icon exists on disk"
+run_test test_uninstall_purge_leftovers "Uninstall --purge removes leftover backups and config when binaries are absent"
 
 echo "================================================="
 echo -e "${BOLD}Test Suite Summary:${NC}"
